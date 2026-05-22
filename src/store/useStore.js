@@ -137,50 +137,56 @@ const useStore = create((set, get) => ({
     
     try {
       const response = await WorkflowAPI.execute(activeFilePath);
-      set({ currentJobId: response.job_id, isWorkflowRunning: true });
+      const jobId = response.job_id;
+      set({ currentJobId: jobId, isWorkflowRunning: true });
 
-      if (get().pollIntervalId) {
-        clearInterval(get().pollIntervalId);
-      }
-
-      const intervalId = setInterval(async () => {
+      // Connect to Real-Time SSE Stream
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
+      const eventSource = new EventSource(`${baseUrl}/workflow/stream/${jobId}`);
+      
+      eventSource.onmessage = (event) => {
         try {
-          const statusData = await WorkflowAPI.getStatus(response.job_id);
+          const data = JSON.parse(event.data);
           
-          if (statusData.active_nodes) {
-             set((state) => ({
-                 nodes: state.nodes.map(n => ({
-                    ...n,
-                    data: {
-                       ...n.data,
-                       status: statusData.active_nodes.includes(n.id) ? 'running' : 'idle'
-                    }
-                 }))
-             }))
-          }
+          set((state) => ({
+            nodes: state.nodes.map(n => {
+              if (n.id === data.node_id) {
+                return {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    status: data.type === 'EXECUTION_STARTED' ? 'running' : 
+                            data.type === 'EXECUTION_COMPLETED' ? 'success' : 
+                            data.type === 'ERROR' ? 'error' : n.data.status,
+                    lastResult: data.content
+                  }
+                }
+              }
+              return n;
+            })
+          }));
 
-          if (statusData.status === 'completed' || statusData.status === 'failed') {
-             clearInterval(get().pollIntervalId);
-             set({ isWorkflowRunning: false, pollIntervalId: null });
-             if (statusData.status === 'failed') {
-                get().addNotification("Workflow execution failed.", "error");
-             } else {
-                get().addNotification("Workflow completed successfully.", "success");
-             }
-             
-             set((state) => ({
-                 nodes: state.nodes.map(n => ({ ...n, data: { ...n.data, status: 'idle' } }))
-             }))
+          if (data.type === 'WORKFLOW_COMPLETED' || data.type === 'ERROR') {
+            eventSource.close();
+            set({ isWorkflowRunning: false });
+            get().addNotification(
+              data.type === 'ERROR' ? `Workflow failed: ${data.content}` : "Workflow completed successfully!", 
+              data.type === 'ERROR' ? 'error' : 'success'
+            );
           }
-        } catch (pollErr) {
-           clearInterval(get().pollIntervalId);
-           set({ isWorkflowRunning: false, pollIntervalId: null });
+        } catch (e) {
+          console.error("Failed to parse SSE event", e);
         }
-      }, 1500);
+      };
 
-      set({ pollIntervalId: intervalId });
+      eventSource.onerror = (err) => {
+        console.error("SSE Connection Error", err);
+        eventSource.close();
+        set({ isWorkflowRunning: false });
+      };
     } catch (e) {
       console.error("Failed to execute workflow", e);
+      get().addNotification("Failed to start workflow. Is the backend running?", "error");
     }
   },
 

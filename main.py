@@ -28,7 +28,8 @@ async def main():
     try:
         consumer = Consumer(conf_consumer)
         producer = Producer(conf_producer)
-        consumer.subscribe(['agent-tasks'])
+        # Listen to the new NEXUS tasks topic
+        consumer.subscribe(['nexus_tasks'])
     except Exception as e:
         print(f"❌ Помилка підключення до Kafka: {e}")
         return
@@ -51,8 +52,8 @@ async def main():
         kafka_producer=producer
     )
 
-    print("🚀 Worker Node успішно запущено!")
-    print(f"📡 Очікування завдань у топіку 'agent-tasks'...")
+    print("🚀 NEXUS Worker Node успішно запущено!")
+    print(f"📡 Очікування завдань у топіку 'nexus_tasks'...")
 
     run = True
     def stop_node(sig, frame):
@@ -65,7 +66,7 @@ async def main():
 
     try:
         while run:
-            # Опитування Kafka на наявність нових повідомлень (асинхронно)
+            # Опитування Kafka на наявність нових повідомлень
             msg = await asyncio.to_thread(consumer.poll, 1.0)
             
             if msg is None:
@@ -78,24 +79,34 @@ async def main():
             try:
                 task_payload = json.loads(msg.value().decode('utf-8'))
                 task_id = task_payload.get("task_id")
+                job_id = task_payload.get("job_id")
                 prompt = task_payload.get("prompt")
 
                 if not task_id or not prompt:
-                    print("⚠️ Отримано невалідний формат завдання (missing task_id or prompt)")
+                    print("⚠️ Отримано невалідний формат завдання")
                     continue
 
                 print(f"📥 Нове завдання [{task_id}]: {prompt}")
 
-                # Виконання логіки агента
+                # Виконання логіки агента (ReAct цикл)
                 final_answer = await engine.run(task_id, prompt)
+                
+                # Повернення результату в Kafka для Оркестратора
+                result_payload = {
+                    "task_id": task_id,
+                    "job_id": job_id,
+                    "result": final_answer
+                }
+                producer.produce('nexus_results', key=task_id, value=json.dumps(result_payload))
+                producer.flush()
                 
                 # Збереження результату у векторну базу даних
                 memory.save_text(
                     text=final_answer, 
-                    metadata={"task_id": task_id, "prompt": prompt, "type": "final_result"}
+                    metadata={"task_id": task_id, "job_id": job_id, "prompt": prompt, "type": "final_result"}
                 )
                 
-                print(f"✅ Завдання {task_id} виконано. Результат збережено в Qdrant.")
+                print(f"✅ Завдання {task_id} виконано. Результат відправлено в 'nexus_results'.")
 
             except json.JSONDecodeError:
                 print("❌ Помилка: Неможливо розпарсити JSON завдання")

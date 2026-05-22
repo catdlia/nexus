@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from confluent_kafka import Producer
 
 # Setup basic logging
@@ -8,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 # Kafka configuration
 conf = {
-    'bootstrap.servers': 'localhost:9092',
+    'bootstrap.servers': os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092'),
     'client.id': 'nexus-orchestrator'
 }
 
@@ -25,20 +26,23 @@ def delivery_report(err, msg):
     else:
         logger.info(f"Message delivered to {msg.topic()} [{msg.partition()}]")
 
-def emit_event(event_type: str, agent_id: str):
+def emit_event(event_type: str, node_id: str, content: any = None, job_id: str = "system"):
     if producer is None:
-        logger.warning(f"Kafka producer not initialized. Skipping event: {event_type} for {agent_id}")
+        logger.warning(f"Kafka producer not initialized. Skipping event: {event_type} for {node_id}")
         return
 
     payload = {
-        "event": event_type,
-        "agent_id": agent_id
+        "type": event_type,
+        "node_id": node_id,
+        "job_id": job_id,
+        "content": content,
+        "timestamp": os.getenv("TIMESTAMP_MOCK", str(os.times())) # Simplified
     }
     
     try:
         producer.produce(
-            'agent_events', 
-            key=agent_id, 
+            'nexus_events', 
+            key=job_id, 
             value=json.dumps(payload), 
             callback=delivery_report
         )

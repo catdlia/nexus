@@ -47,5 +47,35 @@ services:
     volumes:
       - .:/app
 
+  orchestrator-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: orchestrator-backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    volumes:
+      - ./backend/workspace:/app/backend/workspace
+      - ./backend/logs:/app/backend/logs
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: "/api/v1"
+    container_name: nexus-frontend
+    depends_on:
+      - orchestrator-backend
+    ports:
+      - "80:80"
+
 volumes:
   qdrant_storage:

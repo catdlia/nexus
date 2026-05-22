@@ -11,7 +11,7 @@ node_modules/
 
 # Секрети та конфіги
 *.env
-.env.*
+.env
 
 # Бази даних
 *.sqlite3
