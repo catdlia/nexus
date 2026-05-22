@@ -1,0 +1,22 @@
+.idea/
+__pycache__/
+*.pyc
+*.pyo
+.env
+venv/
+*.log
+.DS_Store
+node_modules/
+
+
+# Секрети та конфіги
+*.env
+.env.*
+
+# Бази даних
+*.sqlite3
+*.db
+
+# Кеш та логи
+*.log
+*.log.*
