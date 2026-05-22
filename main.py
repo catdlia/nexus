@@ -65,8 +65,8 @@ async def main():
 
     try:
         while run:
-            # Опитування Kafka на наявність нових повідомлень
-            msg = consumer.poll(1.0)
+            # Опитування Kafka на наявність нових повідомлень (асинхронно)
+            msg = await asyncio.to_thread(consumer.poll, 1.0)
             
             if msg is None:
                 continue

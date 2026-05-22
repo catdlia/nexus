@@ -138,7 +138,11 @@ const useStore = create((set, get) => ({
     try {
       const response = await WorkflowAPI.execute(activeFilePath);
       set({ currentJobId: response.job_id, isWorkflowRunning: true });
-      
+
+      if (get().pollIntervalId) {
+        clearInterval(get().pollIntervalId);
+      }
+
       const intervalId = setInterval(async () => {
         try {
           const statusData = await WorkflowAPI.getStatus(response.job_id);

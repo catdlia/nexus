@@ -10,10 +10,16 @@ class QdrantMemory:
     def __init__(self, host: str = "localhost", port: int = 6333):
         self.client = QdrantClient(host=host, port=port)
         self.collection_name = "agent_memory"
-        # Ініціалізуємо легку локальну модель для ембедінгів
-        print("⏳ Завантаження моделі ембедінгів (це займе кілька секунд)...")
-        self.embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
+        self._embedding_model = None
         self._ensure_collection()
+
+    @property
+    def embedding_model(self):
+        """Ледача ініціалізація моделі ембедінгів"""
+        if self._embedding_model is None:
+            print("⏳ Завантаження моделі ембедінгів (це займе кілька секунд)...")
+            self._embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
+        return self._embedding_model
 
     def _ensure_collection(self):
         """
