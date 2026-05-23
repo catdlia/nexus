@@ -153,15 +153,15 @@ async def update_file(p: dict):
     with open(get_safe_path(p['path']), "w") as f: f.write(p.get('content', ''))
     return {"status": "ok"}
 
-# --- Synchronous Copilot Chat (Bug 2 Fix) ---
+# --- Synchronous Copilot Chat (FIX 1) ---
 @app.post("/api/v1/copilot/chat")
 async def copilot_chat(data: ChatRequest):
     safety = await guardrail_check(data.message)
     if not safety["safe"]:
         raise HTTPException(status_code=400, detail=f"Safety Filter Blocked: {safety['label']}")
 
-    # Direct synchronous call to Copilot Engine
     try:
+        # Call copilot directly (Synchronous from Backend perspective)
         response = await copilot.chat(
             message=data.message,
             active_file=data.context_file or "",
@@ -169,44 +169,35 @@ async def copilot_chat(data: ChatRequest):
             history=data.history or []
         )
         
-        # If response triggers execution, we use Kafka to tell the worker to start
-        # OR we can just spawn it here if we want full backend-controlled execution
         if response.startswith("ACTION_TRIGGER_EXECUTION:"):
             task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
             task_id = str(uuid.uuid4())
             
-            # Forward the execution trigger to the worker via Kafka (agent-tasks)
-            payload = {"task_id": task_id, "task_description": task_desc}
-            kafka_producer.produce("agent-tasks", value=json.dumps(payload).encode('utf-8'))
+            # Start background worker via Kafka
+            kafka_producer.produce('agent-tasks', value=json.dumps({
+                "task_id": task_id, 
+                "task_description": task_desc
+            }).encode('utf-8'))
             kafka_producer.flush()
             
             return {
-                "text": f"🚀 План затверджено! Починаю Побудову.\nWidget: http://localhost:8000/api/v1/widget/{task_id}"
+                "text": f"🚀 План затверджено! Починаю генерацію агента.\n\n**[Тестовий Віджет (Alpha)](/api/v1/widget/{task_id})**\n\n*Граф виконання будується на панелі зліва...*"
             }
 
         return {"text": response}
     except Exception as e:
+        print(f"Copilot Chat Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- Compatibility Endpoint (Bug 1 Fix) ---
+# --- Compatibility Endpoint (FIX 4) ---
 @app.post("/api/v1/orchestrator/run")
 async def orchestrator_run(data: dict):
-    """
-    Compatibility endpoint for frontend calls to /orchestrator/run.
-    Returns a mock/default YAML graph to satisfy UI components.
-    """
-    prompt = data.get("prompt", "")
-    mock_yaml = f"""
-name: initial_plan
-nodes:
-  - id: node_init
-    type: MAIN
-    status: completed
-    meta:
-      summary: "Аналіз запиту: {prompt}"
-edges: []
-"""
-    return {"yaml_graph": mock_yaml}
+    """Mock endpoint to prevent UI crashes if still called."""
+    return {
+        "status": "ok",
+        "message": "Compatibility mode active",
+        "yaml_graph": "name: compatibility_mock\nnodes: []\nedges: []"
+    }
 
 @app.get("/api/v1/tools")
 async def get_tools():

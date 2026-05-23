@@ -277,7 +277,7 @@ export default defineConfig({
 ```yaml
 services:
   qdrant:
-    image: qdrant/qdrant:v1.9.0
+    image: qdrant/qdrant:latest
     container_name: qdrant
     ports:
       - "6333:6333"
@@ -5185,7 +5185,7 @@ Always be concise and helpful.
 Вибери ОДИН з намірів:
 1. "PLANNING" - Користувач дає НОВУ задачу або уточнює вимоги.
 2. "APPROVE_TOOL" - Користувач каже "Так/Роби/Згоден" на СТВОРЕННЯ КАСТОМНОГО ІНСТРУМЕНТА.
-3. "APPROVE_EXECUTE" - Користувач каже "Так/Роби/Запускай" на ЗАПУСТИТИ АГЕНТА (confirmed plan).
+3. "APPROVE_EXECUTE" - Користувач каже "Так/Роби/Запускай" на ЗАПУСТИТИ АГЕНТА (confirmed plan). Якщо користувач погоджується на запропонований план, повертай intent: APPROVE_EXECUTE.
 4. "REVISION" - Користувач знайшов помилку або просить змінити частину вже існуючого плану/результату.
 
 Поверни СТРОГО JSON:
@@ -5732,27 +5732,23 @@ class GoogleSearchAgent(BaseTool):
         }
         super().__init__(
             name="google_search_agent", 
-            description="Агент для здійснення пошуку в Google", 
+            description="Агент для пошуку в Google", 
             parameters_schema=schema
         )
 
     async def execute(self, **kwargs):
-        query = kwargs.get("query")
+        query = kwargs["query"]
         url = f"https://www.google.com/search?q={query}"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-        }
-        req = urllib.request.Request(url, headers=headers)
-        response = urllib.request.urlopen(req)
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        response = urllib.request.urlopen(request)
         html = response.read().decode("utf-8")
-        links = re.findall(r'<a href="([^"]+)"', html)
-        results = []
+        links = re.findall(r"<a href=\"(.*?)\"", html)
+        curl_commands = []
         for link in links:
             if link.startswith("/url"):
-                results.append(link.split("&")[0].replace("/url?q=", ""))
-        curl_commands = []
-        for result in results:
-            curl_commands.append(f"curl {result}")
+                link = link.split("&")[0].replace("/url?q=", "")
+                curl_command = f"curl {link}"
+                curl_commands.append(curl_command)
         return "\n".join(curl_commands)
 ```
 
@@ -6235,15 +6231,15 @@ async def update_file(p: dict):
     with open(get_safe_path(p['path']), "w") as f: f.write(p.get('content', ''))
     return {"status": "ok"}
 
-# --- Synchronous Copilot Chat (Bug 2 Fix) ---
+# --- Synchronous Copilot Chat (FIX 1) ---
 @app.post("/api/v1/copilot/chat")
 async def copilot_chat(data: ChatRequest):
     safety = await guardrail_check(data.message)
     if not safety["safe"]:
         raise HTTPException(status_code=400, detail=f"Safety Filter Blocked: {safety['label']}")
 
-    # Direct synchronous call to Copilot Engine
     try:
+        # Call copilot directly (Synchronous from Backend perspective)
         response = await copilot.chat(
             message=data.message,
             active_file=data.context_file or "",
@@ -6251,44 +6247,35 @@ async def copilot_chat(data: ChatRequest):
             history=data.history or []
         )
         
-        # If response triggers execution, we use Kafka to tell the worker to start
-        # OR we can just spawn it here if we want full backend-controlled execution
         if response.startswith("ACTION_TRIGGER_EXECUTION:"):
             task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
             task_id = str(uuid.uuid4())
             
-            # Forward the execution trigger to the worker via Kafka (agent-tasks)
-            payload = {"task_id": task_id, "task_description": task_desc}
-            kafka_producer.produce("agent-tasks", value=json.dumps(payload).encode('utf-8'))
+            # Start background worker via Kafka
+            kafka_producer.produce('agent-tasks', value=json.dumps({
+                "task_id": task_id, 
+                "task_description": task_desc
+            }).encode('utf-8'))
             kafka_producer.flush()
             
             return {
-                "text": f"🚀 План затверджено! Починаю Побудову.\nWidget: http://localhost:8000/api/v1/widget/{task_id}"
+                "text": f"🚀 План затверджено! Починаю генерацію агента.\n\n**[Тестовий Віджет (Alpha)](/api/v1/widget/{task_id})**\n\n*Граф виконання будується на панелі зліва...*"
             }
 
         return {"text": response}
     except Exception as e:
+        print(f"Copilot Chat Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- Compatibility Endpoint (Bug 1 Fix) ---
+# --- Compatibility Endpoint (FIX 4) ---
 @app.post("/api/v1/orchestrator/run")
 async def orchestrator_run(data: dict):
-    """
-    Compatibility endpoint for frontend calls to /orchestrator/run.
-    Returns a mock/default YAML graph to satisfy UI components.
-    """
-    prompt = data.get("prompt", "")
-    mock_yaml = f"""
-name: initial_plan
-nodes:
-  - id: node_init
-    type: MAIN
-    status: completed
-    meta:
-      summary: "Аналіз запиту: {prompt}"
-edges: []
-"""
-    return {"yaml_graph": mock_yaml}
+    """Mock endpoint to prevent UI crashes if still called."""
+    return {
+        "status": "ok",
+        "message": "Compatibility mode active",
+        "yaml_graph": "name: compatibility_mock\nnodes: []\nedges: []"
+    }
 
 @app.get("/api/v1/tools")
 async def get_tools():
