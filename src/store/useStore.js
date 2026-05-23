@@ -1,72 +1,24 @@
 import { create } from 'zustand'
-import { applyNodeChanges, applyEdgeChanges } from 'reactflow'
+import { applyNodeChanges, applyEdgeChanges, addEdge } from 'reactflow'
 import yaml from 'js-yaml'
 import { WorkspaceAPI, CopilotAPI, WorkflowAPI } from '../api/services'
 
 const useStore = create((set, get) => ({
-  // --- PROJECT MANAGEMENT STATE ---
+  // UI State
+  activeTab: 'graph',
+  setActiveTab: (tab) => set({ activeTab: tab }),
+
+  // Notifications
   notifications: [],
   addNotification: (message, type = 'error') => {
     const id = Date.now();
-    set((state) => ({ notifications: [...(state.notifications || []), { id, message, type }] }));
+    set((state) => ({ notifications: [...state.notifications, { id, message, type }] }));
     setTimeout(() => {
       set((state) => ({ notifications: state.notifications.filter(n => n.id !== id) }));
     }, 4000);
   },
-  projects: [],
-  activeProjectId: null,
 
-  createProject: (name) => {
-    const newProject = {
-      id: `proj-${Date.now()}`,
-      name: name || `XAI Project #${get().projects.length + 1}`,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    
-    set((state) => ({
-      projects: [...state.projects, newProject]
-    }));
-    
-    get().selectProject(newProject.id);
-  },
-
-  selectProject: (id) => {
-    // Reset workspace state for the selected project
-    set({
-      activeProjectId: id,
-      executionStatus: 'idle',
-      traceGraph: { nodes: [], edges: [] },
-      selectedNodeData: null,
-      messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті.' }],
-      isThinking: false,
-      pollIntervalId: null,
-      activeAnalysisId: null
-    });
-  },
-
-  closeProject: () => {
-    set({ activeProjectId: null });
-  },
-
-  // --- EXISTING WORKSPACE STATE ---
-  analyses: [],
-  activeAnalysisId: null,
-  executionStatus: 'idle', 
-  isThinking: false,
-  pollIntervalId: null,
-
-  traceGraph: {
-    nodes: [],
-    edges: [],
-  },
-  selectedNodeData: null,
-
-  messages: [
-    { role: 'model', text: 'XAI Дашборд ініціалізовано. Опишіть задачу для аналізу.' }
-  ],
-
-  // File System State
+  // File System State (REST Backed)
   tree: [],
   activeFilePath: null,
   fileContent: '',
@@ -77,7 +29,7 @@ const useStore = create((set, get) => ({
       set({ tree: tree || [] });
     } catch (e) {
       console.error("Failed to fetch workspace", e);
-      set({ tree: [] });
+      set({ tree: [] }); 
     }
   },
 
@@ -86,72 +38,167 @@ const useStore = create((set, get) => ({
     try {
       const data = await WorkspaceAPI.getFile(path);
       set({ fileContent: data.content });
+      if (path.endsWith('.yaml') || path.endsWith('.yml')) {
+        get().syncYamlToGraph(data.content);
+        set({ activeTab: 'graph' });
+      } else {
+        set({ activeTab: 'code' });
+      }
     } catch (e) {
       console.error("Failed to fetch file", e);
     }
   },
 
-  createNewAnalysis: () => {
-    const { pollIntervalId } = get();
-    if (pollIntervalId) clearInterval(pollIntervalId);
-
-    const newId = `analysis-${Date.now().toString(36)}`;
-    const newAnalysis = {
-      id: newId,
-      name: `Аналіз #${get().analyses.length + 1}`,
-      timestamp: new Date().toISOString()
-    };
-
-    set({
-      analyses: [...get().analyses, newAnalysis],
-      activeAnalysisId: newId,
-      executionStatus: 'idle',
-      traceGraph: { nodes: [], edges: [] },
-      selectedNodeData: null,
-      messages: [{ role: 'model', text: 'Нову сесію створено. Очікую ваш запит у чаті.' }],
-      isThinking: false,
-      pollIntervalId: null
-    });
+  setFileContentLocally: (content) => {
+    set({ fileContent: content });
   },
 
-  onNodesChange: (changes) => {
-    set((state) => ({
-      traceGraph: {
-        ...state.traceGraph,
-        nodes: applyNodeChanges(changes, state.traceGraph.nodes)
+  updateActiveFile: async (content) => {
+    const { activeFilePath } = get();
+    if (!activeFilePath) return;
+    try {
+      await WorkspaceAPI.updateFile(activeFilePath, content);
+      console.log(`Saved ${activeFilePath}`);
+    } catch (e) {
+      console.error("Failed to update file", e);
+    }
+  },
+
+  createFile: async (path, isFolder) => {
+    try {
+      await WorkspaceAPI.createFile(path, isFolder);
+      await get().fetchWorkspace();
+    } catch (e) {
+      console.error("Failed to create", e);
+    }
+  },
+
+  deleteFile: async (path) => {
+    try {
+      await WorkspaceAPI.deleteFile(path);
+      if (get().activeFilePath === path || get().activeFilePath?.startsWith(path + '/')) {
+         set({ activeFilePath: null, fileContent: '' });
       }
-    }))
+      await get().fetchWorkspace();
+    } catch (e) {
+      console.error("Failed to delete", e);
+    }
+  },
+
+  // Graph State
+  nodes: [],
+  edges: [],
+  onNodesChange: (changes) => {
+    set({
+      nodes: applyNodeChanges(changes, get().nodes),
+    })
+    get().triggerAutoSync()
   },
   onEdgesChange: (changes) => {
-    set((state) => ({
-      traceGraph: {
-        ...state.traceGraph,
-        edges: applyEdgeChanges(changes, state.traceGraph.edges)
-      }
-    }))
+    set({
+      edges: applyEdgeChanges(changes, get().edges),
+    })
+    get().triggerAutoSync()
   },
-  setSelectedNode: (nodeId) => {
-    const node = get().traceGraph.nodes.find(n => n.id === nodeId);
-    if (node) {
-      set({ selectedNodeData: node.data.meta || null });
+  onConnect: (connection) => {
+    set({
+      edges: addEdge({ ...connection, animated: true, style: { stroke: connection.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 } }, get().edges),
+    })
+    get().triggerAutoSync()
+  },
+  addNode: (node) => {
+    set({ nodes: [...get().nodes, node] })
+    get().triggerAutoSync()
+  },
+  
+  triggerAutoSync: () => {
+     const { activeFilePath, syncGraphToYaml } = get()
+     if (activeFilePath && (activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml'))) {
+       const yamlOutput = syncGraphToYaml()
+       get().setFileContentLocally(yamlOutput)
+       get().updateActiveFile(yamlOutput)
+     }
+  },
+
+  setNodes: (nodes) => set({ nodes }),
+  setEdges: (edges) => set({ edges }),
+
+  // Workflow Execution State
+  currentJobId: null,
+  isWorkflowRunning: false,
+  pollIntervalId: null,
+
+  executeWorkflow: async () => {
+    const { activeFilePath } = get();
+    if (!activeFilePath || !(activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml'))) {
+      get().addNotification("Please select a YAML workflow file first.", 'warning');
+      return;
+    }
+    
+    try {
+      const response = await WorkflowAPI.execute(activeFilePath);
+      set({ currentJobId: response.job_id, isWorkflowRunning: true });
+
+      if (get().pollIntervalId) {
+        clearInterval(get().pollIntervalId);
+      }
+
+      const intervalId = setInterval(async () => {
+        try {
+          const statusData = await WorkflowAPI.getStatus(response.job_id);
+          
+          if (statusData.active_nodes) {
+             set((state) => ({
+                 nodes: state.nodes.map(n => ({
+                    ...n,
+                    data: {
+                       ...n.data,
+                       status: statusData.active_nodes.includes(n.id) ? 'running' : 'idle'
+                    }
+                 }))
+             }))
+          }
+
+          if (statusData.status === 'completed' || statusData.status === 'failed') {
+             clearInterval(get().pollIntervalId);
+             set({ isWorkflowRunning: false, pollIntervalId: null });
+             if (statusData.status === 'failed') {
+                get().addNotification("Workflow execution failed.", "error");
+             } else {
+                get().addNotification("Workflow completed successfully.", "success");
+             }
+             
+             set((state) => ({
+                 nodes: state.nodes.map(n => ({ ...n, data: { ...n.data, status: 'idle' } }))
+             }))
+          }
+        } catch (pollErr) {
+           clearInterval(get().pollIntervalId);
+           set({ isWorkflowRunning: false, pollIntervalId: null });
+        }
+      }, 1500);
+
+      set({ pollIntervalId: intervalId });
+    } catch (e) {
+      console.error("Failed to execute workflow", e);
     }
   },
+
+  // Chat State
+  messages: [
+    { role: 'model', text: 'Систему ініціалізовано (REST). Граф готовий до роботи.' }
+  ],
+  isThinking: false,
 
   sendMessage: async (text) => {
-    if (!get().activeAnalysisId) {
-      get().createNewAnalysis();
-    }
-
     // Зберігаємо історію до додавання нового повідомлення
     const currentMessages = get().messages;
     const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
 
     set((state) => ({ 
       messages: [...state.messages, { role: 'user', text }],
-      executionStatus: 'processing',
-      isThinking: true,
-      traceGraph: { nodes: [], edges: [] }
-    }));
+      isThinking: true 
+    }))
 
     try {
       const { activeFilePath, fileContent } = get();
@@ -161,12 +208,6 @@ const useStore = create((set, get) => ({
         messages: [...state.messages, { role: 'model', text: response.text || response }],
         isThinking: false
       }))
-      
-      // Симуляція відображення графу після відповіді (або за логікою воркера)
-      if (response.includes("ACTION_TRIGGER_EXECUTION")) {
-         // Тут зазвичай починається моніторинг Kafka, але для UI-тесту викличемо рендер
-         setTimeout(() => get().renderYamlTrace([]), 1000);
-      }
     } catch (e) {
       set((state) => ({
         messages: [...state.messages, { role: 'model', text: 'Помилка з\'єднання з сервером Copilot.' }],
@@ -175,119 +216,63 @@ const useStore = create((set, get) => ({
     }
   },
 
-  renderYamlTrace: (kafkaLogs) => {
-    const mockYamlStructure = `
-name: xai_standard_trace
-nodes:
-  - id: node_orchestrator
-    type: ORCHESTRATOR
-    status: completed
-    meta:
-      role: "ORCHESTRATOR"
-      model: "llama-3.3-70b-versatile"
-      tokens_used: 1240
-      execution_time: "1.8s"
-      reasoning: "Розбив запит користувача на 2 паралельні задачі: пошук даних і валідація формату."
-      summary: "Запит декомпозовано на 3 підзадачі. Визначено маршрут виконання."
-      logs: [" [INFO] Аналіз промпту", " [INFO] Побудова плану", " [SUCCESS] Маршрутизацію завершено"]
-      
-  - id: node_executor
-    type: EXECUTOR
-    status: completed
-    meta:
-      role: "EXECUTOR"
-      model: "python_executor"
-      tokens_used: 850
-      execution_time: "2.5s"
-      reasoning: "Звернувся до DuckDuckGo API для збору актуальної статистики по запиту."
-      summary: "Виконано пошук у системних файлах та зовнішніх API. Отримано сирі дані."
-      logs: [" [ACTION] Виклик web_search", " [ACTION] Читання логів", " [SUCCESS] Дані отримано"]
-
-  - id: node_validator
-    type: VALIDATOR
-    status: failed
-    meta:
-      role: "VALIDATOR"
-      model: "llama-guard-8b"
-      tokens_used: 310
-      execution_time: "0.5s"
-      reasoning: "Перевірка зібраних даних виявила підозрілу аномалію: джерело не є достовірним."
-      summary: "ВИЯВЛЕНО ГАЛЮЦИНАЦІЮ: Модель намагалася використати неіснуючий метод API."
-      logs: [" [CHECK] Валідація JSON", " [ERROR] Неспівпадіння схеми", " [ALERT] Запит на перезапуск"]
-
-  - id: node_synthesizer
-    type: SYNTHESIZER
-    status: processing
-    meta:
-      role: "SYNTHESIZER"
-      model: "gemini-2.5-flash"
-      tokens_used: 0
-      execution_time: "pending"
-      reasoning: "Очікую резолюції від валідатора для формування фінального віджета."
-      summary: "В процесі очікування..."
-      logs: [" [INFO] Очікування даних від EXECUTOR та VALIDATOR"]
-
-edges:
-  - source: node_orchestrator
-    target: node_executor
-    data:
-      payload_type: "JSON Task"
-      size: "1.2 KB"
-      content: '{"task": "search_stats", "query": "latest market trends"}'
-  - source: node_executor
-    target: node_validator
-    data:
-      payload_type: "Raw Array"
-      size: "8.4 KB"
-      content: '[{"source": "unknown.com", "data": 404}]'
-  - source: node_validator
-    target: node_synthesizer
-    data:
-      payload_type: "Validation Signal"
-      size: "120 B"
-      content: '{"status": "HALT", "reason": "hallucination_detected"}'
-`;
-
+  // Sync Logic
+  syncYamlToGraph: (yamlString) => {
     try {
-      const data = yaml.load(mockYamlStructure);
+      const data = yaml.load(yamlString)
+      if (!data || typeof data !== 'object') return
 
-      const parsedNodes = data.nodes.map((n, idx) => ({
-        id: n.id,
-        type: 'universal',
-        position: { x: 250, y: idx * 180 + 50 },
-        data: {
-          label: n.id,
-          status: n.status,
-          meta: n.meta
-        }
-      }));
-
-      const parsedEdges = data.edges.map((e, idx) => ({
-        id: `e-${idx}`,
-        source: e.source,
-        target: e.target,
-        animated: true,
-        data: e.data,
-        style: {
-          stroke: e.source === 'node_validator' ? '#ef4444' : '#10b981',
-          strokeWidth: 2
-        }
-      }));
-
-      set({
-        traceGraph: {
-          nodes: parsedNodes,
-          edges: parsedEdges,
+      const newNodes = (data.nodes || []).map((node, index) => ({
+        id: node.id,
+        type: node.type || 'MAIN',
+        position: node.position || { x: index * 300 + 100, y: 150 },
+        data: { 
+          label: node.id,
+          model: node.model_config?.model || 'gemini-2.5-flash',
+          instruction: node.instruction || ''
         },
-        executionStatus: 'completed',
-        isThinking: false,
-        messages: [...get().messages, { role: 'model', text: 'Аналіз завершено згідно з архітектурою XAI. Знайдено критичне зауваження у валідаторі. Натисніть на ноду або зв\'язок для деталей.' }]
-      });
+        tools: node.tools || []
+      }))
 
+      const newEdges = (data.edges || []).map((edge, index) => ({
+        id: \`e-\${edge.source}-\${edge.target}-\${index}\`,
+        source: edge.source,
+        target: edge.target,
+        animated: true,
+        style: { stroke: edge.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 },
+      }))
+
+      set({ nodes: newNodes, edges: newEdges })
     } catch (e) {
-      console.error("Помилка парсингу XAI маніфесту:", e);
+      console.warn('YAML Parse Error (Graph sync paused until fixed):', e.message)
     }
-  }
-}));
+  },
 
-export default useStore;
+  syncGraphToYaml: () => {
+    const { nodes, edges } = get()
+    const cleanNodes = nodes.map(n => ({
+      id: n.id,
+      type: n.type,
+      position: n.position,
+      instruction: n.data.instruction,
+      tools: n.tools || [],
+      model_config: {
+        model: n.data.model
+      }
+    }))
+    const cleanEdges = edges.map(e => ({
+      source: e.source,
+      target: e.target
+    }))
+    
+    const output = {
+      name: 'agent_pipeline',
+      nodes: cleanNodes,
+      edges: cleanEdges
+    }
+    
+    return yaml.dump(output)
+  }
+}))
+
+export default useStore
