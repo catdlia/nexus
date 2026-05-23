@@ -1,0 +1,10 @@
+confluent-kafka
+qdrant-client
+groq
+pydantic
+python-dotenv
+duckduckgo-search
+fastembed
+pyyaml
+fastapi
+uvicorn

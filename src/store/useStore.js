@@ -1,267 +1,214 @@
 import { create } from 'zustand'
-import { applyNodeChanges, applyEdgeChanges, addEdge } from 'reactflow'
+import { applyNodeChanges, applyEdgeChanges } from 'reactflow'
 import yaml from 'js-yaml'
-import { WorkspaceAPI, CopilotAPI, WorkflowAPI } from '../api/services'
 
 const useStore = create((set, get) => ({
-  // UI State
-  activeTab: 'graph',
-  setActiveTab: (tab) => set({ activeTab: tab }),
-
-  // Notifications
+  // --- СПОВІЩЕННЯ ---
   notifications: [],
   addNotification: (message, type = 'error') => {
     const id = Date.now();
-    set((state) => ({ notifications: [...state.notifications, { id, message, type }] }));
+    set((state) => ({ notifications: [...(state.notifications || []), { id, message, type }] }));
     setTimeout(() => {
       set((state) => ({ notifications: state.notifications.filter(n => n.id !== id) }));
     }, 4000);
   },
 
-  // File System State (REST Backed)
-  tree: [],
-  activeFilePath: null,
-  fileContent: '',
-  
-  fetchWorkspace: async () => {
-    try {
-      const tree = await WorkspaceAPI.getTree();
-      set({ tree: tree || [] });
-    } catch (e) {
-      console.error("Failed to fetch workspace", e);
-      set({ tree: [] }); // Graceful degradation
-    }
+  // --- ПРОЄКТИ / ДАШБОРД ---
+  projects: [],
+  activeProjectId: null,
+
+  createProject: (name) => {
+    const currentProjects = get().projects || [];
+    const newProject = {
+      id: `proj-${Date.now()}`,
+      name: name || `XAI Project #${currentProjects.length + 1}`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    set((state) => ({ projects: [...(state.projects || []), newProject] }));
+    get().selectProject(newProject.id);
   },
 
-  setActiveFile: async (path) => {
-    set({ activeFilePath: path });
-    try {
-      const data = await WorkspaceAPI.getFile(path);
-      set({ fileContent: data.content });
-      if (path.endsWith('.yaml') || path.endsWith('.yml')) {
-        get().syncYamlToGraph(data.content);
-        set({ activeTab: 'graph' });
-      } else {
-        set({ activeTab: 'code' });
-      }
-    } catch (e) {
-      console.error("Failed to fetch file", e);
-    }
+  selectProject: (id) => {
+    set({
+      activeProjectId: id,
+      executionStatus: 'idle',
+      nodes: [],
+      edges: [],
+      selectedNodeData: null,
+      selectedEdgeData: null,
+      messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті.' }],
+      isThinking: false,
+      pollIntervalId: null,
+      activeAnalysisId: null
+    });
   },
 
-  setFileContentLocally: (content) => {
-    set({ fileContent: content });
+  closeProject: () => set({ activeProjectId: null }),
+
+  // --- АНАЛІЗИ (Сесії всередині проєкту) ---
+  analyses: [],
+  activeAnalysisId: null,
+
+  createNewAnalysis: () => {
+    if (get().pollIntervalId) clearTimeout(get().pollIntervalId);
+    const safeAnalyses = get().analyses || [];
+    const newId = `analysis-${Date.now().toString(36)}`;
+
+    set({
+      analyses: [...safeAnalyses, { id: newId, name: `Аналіз #${safeAnalyses.length + 1}` }],
+      activeAnalysisId: newId,
+      executionStatus: 'idle',
+      nodes: [],
+      edges: [],
+      selectedNodeData: null,
+      selectedEdgeData: null,
+      messages: [{ role: 'model', text: 'Нову сесію створено. Очікую ваш запит.' }],
+      isThinking: false,
+      pollIntervalId: null
+    });
   },
 
-  updateActiveFile: async (content) => {
-    const { activeFilePath } = get();
-    if (!activeFilePath) return;
-    try {
-      await WorkspaceAPI.updateFile(activeFilePath, content);
-      console.log(`Saved ${activeFilePath}`);
-    } catch (e) {
-      console.error("Failed to update file", e);
-    }
-  },
-
-  createFile: async (path, isFolder) => {
-    try {
-      await WorkspaceAPI.createFile(path, isFolder);
-      await get().fetchWorkspace();
-    } catch (e) {
-      console.error("Failed to create", e);
-    }
-  },
-
-  deleteFile: async (path) => {
-    try {
-      await WorkspaceAPI.deleteFile(path);
-      if (get().activeFilePath === path || get().activeFilePath?.startsWith(path + '/')) {
-         set({ activeFilePath: null, fileContent: '' });
-      }
-      await get().fetchWorkspace();
-    } catch (e) {
-      console.error("Failed to delete", e);
-    }
-  },
-
-  // Graph State
+  // --- СТАН ГРАФА ---
   nodes: [],
   edges: [],
-  onNodesChange: (changes) => {
-    set({
-      nodes: applyNodeChanges(changes, get().nodes),
-    })
-    get().triggerAutoSync()
-  },
-  onEdgesChange: (changes) => {
-    set({
-      edges: applyEdgeChanges(changes, get().edges),
-    })
-    get().triggerAutoSync()
-  },
-  onConnect: (connection) => {
-    set({
-      edges: addEdge({ ...connection, animated: true, style: { stroke: connection.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 } }, get().edges),
-    })
-    get().triggerAutoSync()
-  },
-  addNode: (node) => {
-    set({ nodes: [...get().nodes, node] })
-    get().triggerAutoSync()
-  },
-  
-  triggerAutoSync: () => {
-     const { activeFilePath, syncGraphToYaml } = get()
-     if (activeFilePath && (activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml'))) {
-       const yamlOutput = syncGraphToYaml()
-       get().setFileContentLocally(yamlOutput)
-       get().updateActiveFile(yamlOutput)
-     }
-  },
-
-  setNodes: (nodes) => set({ nodes }),
-  setEdges: (edges) => set({ edges }),
-
-  // Workflow Execution State
-  currentJobId: null,
-  isWorkflowRunning: false,
+  selectedNodeData: null,
+  selectedEdgeData: null,
+  executionStatus: 'idle',
+  isThinking: false,
   pollIntervalId: null,
 
-  executeWorkflow: async () => {
-    const { activeFilePath } = get();
-    if (!activeFilePath || !(activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml'))) {
-      get().addNotification("Please select a YAML workflow file first.", 'warning');
-      return;
-    }
-    
-    try {
-      const response = await WorkflowAPI.execute(activeFilePath);
-      set({ currentJobId: response.job_id, isWorkflowRunning: true });
-      
-      const intervalId = setInterval(async () => {
-        try {
-          const statusData = await WorkflowAPI.getStatus(response.job_id);
-          
-          if (statusData.active_nodes) {
-             set((state) => ({
-                 nodes: state.nodes.map(n => ({
-                    ...n,
-                    data: {
-                       ...n.data,
-                       status: statusData.active_nodes.includes(n.id) ? 'running' : 'idle'
-                    }
-                 }))
-             }))
-          }
+  onNodesChange: (changes) => set({ nodes: applyNodeChanges(changes, get().nodes) }),
+  onEdgesChange: (changes) => set({ edges: applyEdgeChanges(changes, get().edges) }),
 
-          if (statusData.status === 'completed' || statusData.status === 'failed') {
-             clearInterval(get().pollIntervalId);
-             set({ isWorkflowRunning: false, pollIntervalId: null });
-             if (statusData.status === 'failed') {
-                get().addNotification("Workflow execution failed.", "error");
-             } else {
-                get().addNotification("Workflow completed successfully.", "success");
-             }
-             
-             set((state) => ({
-                 nodes: state.nodes.map(n => ({ ...n, data: { ...n.data, status: 'idle' } }))
-             }))
-          }
-        } catch (pollErr) {
-           clearInterval(get().pollIntervalId);
-           set({ isWorkflowRunning: false, pollIntervalId: null });
-        }
-      }, 1500);
-
-      set({ pollIntervalId: intervalId });
-    } catch (e) {
-      console.error("Failed to execute workflow", e);
-    }
+  setSelectedNode: (nodeId) => {
+    const node = get().nodes.find(n => n.id === nodeId);
+    if (node) set({ selectedNodeData: { ...node.data.meta, id: node.id }, selectedEdgeData: null });
   },
 
-  // Chat State
-  messages: [
-    { role: 'model', text: 'Систему ініціалізовано (REST). Граф готовий до роботи.' }
-  ],
-  isThinking: false,
+  setSelectedEdge: (edgeId) => {
+    const edge = get().edges.find(e => e.id === edgeId);
+    if (edge) set({ selectedEdgeData: { ...edge.data, id: edge.id }, selectedNodeData: null });
+  },
+
+  // --- ЧАТ ---
+  messages: [{ role: 'model', text: 'Систему ініціалізовано. Опишіть задачу.' }],
 
   sendMessage: async (text) => {
-    set((state) => ({ 
-      messages: [...state.messages, { role: 'user', text }],
-      isThinking: true 
-    }))
+    if (!get().activeAnalysisId) get().createNewAnalysis();
+
+    // Зберігаємо історію до додавання нового повідомлення
+    const currentMessages = get().messages || [];
+    const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
+
+    set((state) => ({
+      messages: [...(state.messages || []), { role: 'user', text }],
+      executionStatus: 'processing',
+      isThinking: true,
+      nodes: [],
+      edges: []
+    }));
 
     try {
-      const { activeFilePath, fileContent } = get();
-      const response = await CopilotAPI.chat(text, activeFilePath || "", fileContent);
+      // Використовуємо CopilotAPI для чату (синхронно тепер)
+      const { CopilotAPI } = await import('../api/services');
+      const response = await CopilotAPI.chat(text, "", "", history);
+      
+      const responseText = response.text || response;
+      
       set((state) => ({
-        messages: [...state.messages, { role: 'model', text: response.text || response }],
+        messages: [...(state.messages || []), { role: 'model', text: responseText }],
         isThinking: false
-      }))
-    } catch (e) {
-      set((state) => ({
-        messages: [...state.messages, { role: 'model', text: 'Помилка з\'єднання з сервером Copilot.' }],
-        isThinking: false
-      }))
-    }
-  },
+      }));
 
-  // Sync Logic
-  syncYamlToGraph: (yamlString) => {
-    try {
-      const data = yaml.load(yamlString)
-      if (!data || typeof data !== 'object') return
-
-      const newNodes = (data.nodes || []).map((node, index) => ({
-        id: node.id,
-        type: node.type || 'MAIN',
-        position: node.position || { x: index * 300 + 100, y: 150 },
-        data: { 
-          label: node.id,
-          model: node.model_config?.model || 'gemini-2.5-flash',
-          instruction: node.instruction || ''
-        },
-      }))
-
-      const newEdges = (data.edges || []).map((edge, index) => ({
-        id: `e-${edge.source}-${edge.target}-${index}`,
-        source: edge.source,
-        target: edge.target,
-        animated: true,
-        style: { stroke: edge.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 },
-      }))
-
-      set({ nodes: newNodes, edges: newEdges })
-    } catch (e) {
-      console.warn('YAML Parse Error (Graph sync paused until fixed):', e.message)
-    }
-  },
-
-  syncGraphToYaml: () => {
-    const { nodes, edges } = get()
-    const cleanNodes = nodes.map(n => ({
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      instruction: n.data.instruction,
-      model_config: {
-        model: n.data.model
+      // Якщо AI тригернув виконання, він зазвичай повертає текст із посиланням на віджет або таск ID
+      const match = responseText.match(/widget\/([a-f0-9-]+)/);
+      if (match && match[1]) {
+         const jobId = match[1];
+         // Тут можна було б запустити SSE, але ми також маємо /orchestrator/run для сумісності
+         // Запустимо "фіктивний" запуск оркестратора для сумісності з UI-компонентами
+         get().startSSEStream(jobId);
       }
-    }))
-    const cleanEdges = edges.map(e => ({
-      source: e.source,
-      target: e.target
-    }))
-    
-    const output = {
-      name: 'agent_pipeline',
-      nodes: cleanNodes,
-      edges: cleanEdges
-    }
-    
-    return yaml.dump(output)
-  }
-}))
 
-export default useStore
+    } catch (error) {
+      console.error("Помилка API:", error);
+      set({ isThinking: false });
+      get().addNotification("Помилка зв'язку з Копілотом", "error");
+    }
+  },
+
+  // --- SSE STREAMING (Відновлено) ---
+  eventSource: null,
+  startSSEStream: (jobId) => {
+    get().stopSSEStream();
+    const baseUrl = window.location.hostname === 'localhost' ? 'http://localhost:8000' : '';
+    const es = new EventSource(`${baseUrl}/api/v1/stream/${jobId}`);
+    
+    es.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (data.event === 'graph_update') {
+        const { nodes, edges } = data.payload;
+        set({ 
+          nodes: nodes.map((n, idx) => ({
+            id: n.id,
+            type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
+            position: { x: 250, y: idx * 180 + 50 },
+            data: { label: n.label, status: n.status, meta: n.actions[0] || {} }
+          })),
+          edges: edges.map(e => ({ ...e, animated: true }))
+        });
+      }
+      if (data.event === 'status_update') {
+        set({ executionStatus: data.payload });
+        if (data.payload === 'completed') set({ isThinking: false });
+      }
+    };
+    set({ eventSource: es });
+  },
+
+  stopSSEStream: () => {
+    if (get().eventSource) {
+      get().eventSource.close();
+      set({ eventSource: null });
+    }
+  },
+
+  // --- ГЕНЕРАТОР ГРАФА ---
+  // Тепер функція ПРИЙМАЄ реальний yaml від бекенду
+  renderYamlTrace: (realYamlString) => {
+    try {
+      // Парсимо те, що прийшло від Іллі, а не мок!
+      const data = yaml.load(realYamlString);
+
+      const parsedNodes = data.nodes.map((n, idx) => ({
+        id: n.id,
+        type: n.type || 'customNode',
+        position: { x: 250, y: idx * 180 + 50 }, // Якщо Ілля зможе генерувати x,y - взагалі топ
+        data: { label: n.id, status: n.status, meta: n.meta }
+      }));
+
+      const parsedEdges = data.edges.map((e, idx) => ({
+        id: `e-${idx}`,
+        source: e.source,
+        target: e.target,
+        animated: true,
+        data: e.data,
+        style: { stroke: e.source.includes('validator') ? '#ef4444' : '#10b981', strokeWidth: 2 }
+      }));
+
+      set({
+        nodes: parsedNodes,
+        edges: parsedEdges,
+        executionStatus: 'completed',
+        isThinking: false,
+        messages: [...(get().messages || []), { role: 'model', text: "Аналіз завершено. Граф побудовано на основі реальних даних!" }]
+      });
+    } catch (e) {
+      console.error("Помилка парсингу реального YAML:", e);
+      get().addNotification("Бекенд прислав невалідний YAML", "error");
+    }
+  }
+}));
+
+export default useStore;

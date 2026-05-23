@@ -25,12 +25,17 @@ export const WorkspaceAPI = {
 };
 
 export const CopilotAPI = {
-  chat: async (message, context_file, context_content) => {
+  chat: async (message, context_file, context_content, history = []) => {
     const response = await apiClient.post('/copilot/chat', {
       message,
       context_file,
-      context_content
+      context_content,
+      history
     });
+    return response.data;
+  },
+  getTools: async () => {
+    const response = await apiClient.get('/tools');
     return response.data;
   }
 };

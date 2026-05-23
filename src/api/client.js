@@ -13,7 +13,11 @@ apiClient.interceptors.response.use(
   (error) => {
     const store = useStore.getState();
     if (error.response) {
-      const msg = `API Error: [${error.response.status}] ${error.response.data?.detail || error.message}`;
+      let detail = error.response.data?.detail || error.message;
+      if (typeof detail === 'object') {
+        detail = JSON.stringify(detail);
+      }
+      const msg = `API Error: [${error.response.status}] ${detail}`;
       console.error(msg);
       store.addNotification(msg, 'error');
     } else {
