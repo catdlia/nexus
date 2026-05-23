@@ -11,9 +11,10 @@
     tailwind.config.js
     vite.config.js
     docker-compose.yml
-    main.py
     package.json
     package-lock.json
+    main.py
+    NEXUS_ARCHITECTURE_v3.md
     tools/
         base_tool.py
         file_system.py
@@ -24,12 +25,12 @@
         memory.py
         tool_registry.py
     engine/
+        tool_generator.py
         consensus.py
-        graph_compiler.py
         copilot.py
         dag_orchestrator.py
+        graph_compiler.py
         react_loop.py
-        tool_generator.py
     workspace/
         custom_tools/
             custom_tool_v0.py
@@ -38,14 +39,17 @@
             http_request_sender_v0.py
             search_agent.py
             search_agent_v0.py
+            google_curl_agent_v0.py
     backend/
         logger.py
         kafka_producer.py
-        main.py
         models.py
+        main.py
         configs/
         workspace/
             ьущц/
+        static/
+            widget.js
     k8s/
         frontend-deployment.yaml
         frontend-service.yaml
@@ -67,6 +71,7 @@
             layout/
                 Sidebar.jsx
                 CopilotPanel.jsx
+                ConfigPanel.jsx
                 ProjectDashboard.jsx
         store/
             useStore.js
@@ -348,121 +353,6 @@ services:
 
 volumes:
   qdrant_storage:
-
-```
-
-**File: `main.py`**
-```python
-import asyncio
-import json
-import os
-import signal
-import traceback
-from dotenv import load_dotenv
-from confluent_kafka import Consumer, Producer
-
-from vector_db.memory import QdrantMemory
-from vector_db.tool_registry import ToolRegistry
-from tools.web_search import WebSearchTool
-from tools.file_system import FileSystemTool
-from tools.python_executor import PythonExecutorTool
-from tools.http_request import HttpTool
-
-from engine.react_loop import AgentEngine
-from engine.copilot import CopilotEngine
-from engine.tool_generator import ToolGenerator
-
-load_dotenv()
-
-async def main():
-    kafka_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-    conf_consumer = {
-        'bootstrap.servers': kafka_servers,
-        'group.id': 'nexus-autonomous-worker',
-        'auto.offset.reset': 'earliest'
-    }
-    
-    producer = Producer({'bootstrap.servers': kafka_servers})
-    consumer = Consumer(conf_consumer)
-    # Зменшили кількість топіків, бо граф будується динамічно
-    consumer.subscribe(['copilot-requests'])
-
-    qdrant_host = os.getenv("QDRANT_HOST", "localhost")
-    qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
-    
-    memory = QdrantMemory(host=qdrant_host, port=qdrant_port)
-    tool_registry = ToolRegistry(host=qdrant_host, port=qdrant_port)
-    
-    tools_dict = {
-        "web_search": WebSearchTool(),
-        "file_system": FileSystemTool(),
-        "python_executor": PythonExecutorTool(),
-        "http_request": HttpTool()
-    }
-    for t in tools_dict.values(): tool_registry.register_tool(t)
-
-    api_key = os.getenv("GROQ_API_KEY")
-    
-    engine = AgentEngine(api_key=api_key, kafka_producer=producer, memory=memory, available_tools=tools_dict)
-    tool_generator = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
-    copilot = CopilotEngine(api_key=api_key, tool_generator=tool_generator)
-
-    print("🚀 NEXUS Autonomous Worker запущено! (Graph as a Mirror Enabled)")
-
-    run = True
-    def stop(s, f): nonlocal run; run = False
-    signal.signal(signal.SIGINT, stop)
-
-    while run:
-        try:
-            msg = await asyncio.to_thread(consumer.poll, 1.0)
-            if msg is None or msg.error(): continue
-
-            topic = msg.topic()
-            payload = json.loads(msg.value().decode('utf-8'))
-            task_id = payload.get("task_id", "unknown")
-
-            if topic == 'copilot-requests':
-                try:
-                    response = await copilot.chat(
-                        message=payload.get("message", ""),
-                        active_file=payload.get("context_file", ""),
-                        file_content=payload.get("context_content", ""),
-                        history=payload.get("history", [])
-                    )
-
-                    if response.startswith("ACTION_TRIGGER_EXECUTION:"):
-                        task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
-                        
-                        confirm_text = (
-                            f"🚀 План затверджено! Починаю автономне виконання.\n\n"
-                            f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
-                            f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
-                        )
-                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
-                        
-                        # Запуск автономного рушія у фоні
-                        asyncio.create_task(engine.run(task_id=task_id, prompt=task_desc))
-                    else:
-                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
-                    
-                    producer.flush()
-                except Exception as e:
-                    error_msg = f"❌ Внутрішня помилка воркера: {str(e)}"
-                    print(error_msg)
-                    traceback.print_exc()
-                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": error_msg}))
-                    producer.flush()
-
-        except Exception as e:
-            print(f"❌ Критична помилка циклу воркера: {e}")
-            await asyncio.sleep(1)
-
-    consumer.close()
-    print("👋 Воркер завершив роботу.")
-
-if __name__ == "__main__":
-    asyncio.run(main())
 
 ```
 
@@ -4156,6 +4046,374 @@ if __name__ == "__main__":
 
 ```
 
+**File: `main.py`**
+```python
+import asyncio
+import json
+import os
+import signal
+import traceback
+from dotenv import load_dotenv
+from confluent_kafka import Consumer, Producer
+
+from vector_db.memory import QdrantMemory
+from vector_db.tool_registry import ToolRegistry
+from tools.web_search import WebSearchTool
+from tools.file_system import FileSystemTool
+from tools.python_executor import PythonExecutorTool
+from tools.http_request import HttpTool
+
+from engine.react_loop import AgentEngine
+from engine.copilot import CopilotEngine
+from engine.tool_generator import ToolGenerator
+from engine.dag_orchestrator import DagOrchestrator
+
+load_dotenv()
+
+async def main():
+    kafka_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    conf_consumer = {
+        'bootstrap.servers': kafka_servers,
+        'group.id': 'nexus-autonomous-worker',
+        'auto.offset.reset': 'latest'
+    }
+    
+    producer = Producer({'bootstrap.servers': kafka_servers})
+    consumer = Consumer(conf_consumer)
+    # Listen to execution tasks only, chat is handled by backend
+    consumer.subscribe(['agent-tasks'])
+
+    qdrant_host = os.getenv("QDRANT_HOST", "localhost")
+    qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
+    
+    memory = QdrantMemory(host=qdrant_host, port=qdrant_port)
+    tool_registry = ToolRegistry(host=qdrant_host, port=qdrant_port)
+    
+    tools_dict = {
+        "web_search": WebSearchTool(),
+        "file_system": FileSystemTool(),
+        "python_executor": PythonExecutorTool(),
+        "http_request": HttpTool()
+    }
+    for t in tools_dict.values(): tool_registry.register_tool(t)
+
+    api_key = os.getenv("GROQ_API_KEY")
+    
+    engine = AgentEngine(api_key=api_key, kafka_producer=producer, memory=memory, available_tools=tools_dict)
+    tool_generator = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
+    orchestrator = DagOrchestrator(agent_engine=engine, tool_generator=tool_generator, tool_registry=tool_registry)
+
+    print("🚀 NEXUS Autonomous Worker (Task Listener) запущено!")
+
+    run = True
+    def stop(s, f): nonlocal run; run = False
+    signal.signal(signal.SIGINT, stop)
+
+    while run:
+        try:
+            msg = await asyncio.to_thread(consumer.poll, 1.0)
+            if msg is None or msg.error(): continue
+
+            topic = msg.topic()
+            payload = json.loads(msg.value().decode('utf-8'))
+            task_id = payload.get("task_id", "unknown")
+
+            if topic == 'agent-tasks':
+                print(f"📥 Отримано нову задачу на виконання: {task_id}")
+                task_desc = payload.get("task_description", "")
+                
+                # Start Alpha execution phase (which triggers the ReAct loop)
+                asyncio.create_task(orchestrator.run_alpha_phase({"task_summary": task_desc}, task_id))
+
+        except Exception as e:
+            print(f"❌ Критична помилка циклу воркера: {e}")
+            await asyncio.sleep(1)
+
+    consumer.close()
+    print("👋 Воркер завершив роботу.")
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+```
+
+**File: `NEXUS_ARCHITECTURE_v3.md`**
+```markdown
+# 🧠 NEXUS AGENT — Архітектурна Концепція v3.0
+> Фінальна версія. Інтегровано всі зауваження команди та зовнішній аналіз.
+
+---
+
+## 1. Візія та Головна Концепція
+
+Ринок переповнений примітивними чат-ботами зі статичними промптами та ручним drag-and-drop. Наша концепція — **AI, що проектує, програмує та оркеструє AI**.
+
+**NEXUS AGENT** — це **Agentic Studio (Agent Factory)**. Користувач описує бізнес-задачу в чаті. **Головний Мета-Оркестратор** самостійно збирає вимоги, проектує пайплайн, генерує кастомні Python-інструменти та розгортає повноцінного AI-агента. 
+
+Граф на фронтенді — це **НЕ інструмент побудови**. Це **"Дзеркало Свідомості"**: він будується після і під час виконання, відображаючи реальні дії агента, згруповані в логічні блоки.
+
+---
+
+## 2. Ключові Архітектурні Принципи (Execution Engine)
+
+### 📐 Принцип 1: Triangulation (Консиліум Експертів)
+
+Для критичних рішень (планування архітектури, генерація коду агента, складний аналіз) — **ніколи не одна модель**. Запит паралельно через `asyncio.gather()` йде в "Зоопарк":
+
+| Модель | Роль | Tool Calling |
+|---|---|---|
+| `meta-llama/llama-4-scout-17b-16e-instruct` | Головний аналітик + Vision | ✅ |
+| `llama-3.3-70b-versatile` | Глибокий аналітик | ✅ |
+| `qwen/qwen3-32b` | Альтернативна точка зору | ✅ |
+| `openai/gpt-oss-120b` | Важкий арбітр | ✅ |
+| `openai/gpt-oss-20b` | Швидкий валідатор | ✅ |
+| `llama-3.1-8b-instant` | Суддя / Summary Maker (швидкий) | ✅ |
+
+**Суддя** (`llama-3.1-8b-instant` або `openai/gpt-oss-20b`) читає всі відповіді й формує єдиний консенсусний план.
+
+> ⚠️ Triangulation — тільки для вузлів критичних рішень. Рутинні операції — одна модель.
+
+### 🛡 Принцип 1.5: Guardrails (окремий шар безпеки)
+
+`meta-llama/llama-prompt-guard-2-86m` — це **класифікатор, не генеративна модель**. Він не підтримує tool calling. Він використовується як окремий `async` middleware-виклик **до** передачі запиту в основний LLM:
+
+```python
+# Виклик через стандартний Groq chat completions API
+# Повертає: label BENIGN / INJECTION / JAILBREAK + score
+response = groq.chat.completions.create(
+    model="meta-llama/llama-prompt-guard-2-86m",
+    messages=[{"role": "user", "content": user_input}]
+)
+label = response.choices[0].message.content  # "BENIGN" або "INJECTION"
+```
+
+Застосовується до:
+1. Вхідних запитів від користувача до Оркестратора
+2. Вхідних запитів до кожного задеплоєного агента (через `/chat` endpoint)
+
+### 🗜 Принцип 2: Context Compression ("Не засирай контекст")
+
+Кожна група міні-агентів працює за чітким циклом з обов'язковими summary-кроками:
+
+```
+[Завдання + Summary попереднього кроку]
+        ↓
+[Консиліум / Основна Дія — Tool Call або генерація]
+        ↓
+[Верифікатор — окремий LLM-виклик: "Результат коректний? Які помилки?"]
+        ↓
+[Summary Maker — llama-3.1-8b-instant стискає результат у ≤5 речень]
+        ↓
+[Передає: Summary + нове Завдання → наступній групі]
+```
+
+100 curl-запитів → в наступну ітерацію йде тільки `"Зібрано 847 товарів, 12 помилок 404, avg $42"`.
+
+### 🔄 Принцип 3: Self-Organizing Mini-Agent Groups
+
+Оркестратор **не захардкоджує** склад груп. Він вирішує динамічно на основі задачі. Частково цей функціонал є і **всередині** фінального агента — агент теж може розбивати підзадачі. Приклад:
+- Парсинг: `[Scraper] → [Cleaner] → [Verifier]`
+- Аналітика: `[Fetcher] → [Triangulation Council] → [Analyst] → [Report Writer]`
+
+### 🛡 Принцип 4: Dynamic Sandboxing
+
+- **Alpha/Beta:** Агент виконується **в одному Python-процесі** (логічна ізоляція через окремий event loop). Docker за 60 секунд — нереально.
+- **Release:** Агент пакується у Docker-образ + K8s Deployment YAML. Повна фізична ізоляція.
+
+---
+
+## 3. Повний Флоу: від Ідеї до Деплою
+
+### Фаза 0: Збір Вимог
+
+```
+Користувач → чат → "Хочу агента для аналізу продажів"
+                         ↓
+         Guardrail перевірка (llama-prompt-guard-2-86m)
+                         ↓
+         Оркестратор: 1-2 уточнюючих питання
+         + генерує "Артефакти вимог" (список тулів, архітектура)
+                         ↓
+         Підтвердження → старт
+```
+
+### Фаза 1: ALPHA (60 секунд)
+
+- Оркестратор через **Triangulation** вибирає архітектуру
+- Збирає агента з **базових наявних скілів** (без генерації нових інструментів)
+- Запускає в **in-process режимі** (без Docker)
+- Повертає тестовий API endpoint або iframe-preview
+- Запускає **Assisted Testing**: або користувач надсилає тестовий запит, або Оркестратор сам генерує і перевіряє
+- Якщо тест провалився — автоматичний запуск Beta
+
+### Фаза 2: BETA (Custom Engineering)
+
+- Оркестратор визначає: стандартних скілів не вистачає
+- Запускає `tool_generator.py` → генерує новий Python-код → зберігає у `workspace/custom_tools/` + Qdrant
+- Re-inject інструменту в агента без повного перезапуску
+- Новий раунд Assisted Testing
+- Все ще **in-process** виконання
+
+### Фаза 3: RELEASE (Deploy Anywhere)
+
+- Консиліум + користувач задоволені результатом
+- Пакування: фінальний YAML/JSON маніфест агента
+- Генерація **Dockerfile** + **K8s Deployment YAML** для ізоляції
+- Деплой у K3s контейнер
+- Генерація: **REST API ключ** + **JS iframe-віджет** для зовнішнього сайту
+
+---
+
+## 4. UI/UX: Граф як "Дзеркало Свідомості"
+
+### Ключовий конфлікт (виявлений зовнішнім аналізом)
+
+**Зараз у коді:** `useStore.js` і `dag_orchestrator.py` залежать від статичного YAML → Graph синхронізації. Граф будується ДО виконання.
+
+**Має бути:** Граф будується ПІСЛЯ/ПІД ЧАС виконання. `FlowCanvas.jsx` має підписатись на SSE/WebSocket і динамічно додавати ноди в реальному часі.
+
+### Структура Графа (post-execution)
+
+```
+[Нода] = логічна група мікро-дій з однією метою
+  → клік: показує повний лог всіх дій всередині (для валідації)
+
+[Шина даних] = ребро графа з метаданими про payload
+  → клік: показує файли/JSON що передались між нодами
+```
+
+Класифікація виконується `engine/graph_compiler.py`:
+- Вхід: raw execution log з Kafka (список `ActionLog`)
+- `llama-3.1-8b-instant` класифікує батчі дій у логічні групи
+- Вихід: ноди + шини → відправляються через Kafka → SSE → фронтенд
+
+### Міні-Оркестратор (Copilot-чат — права панель)
+
+Якщо щось не подобається — пишеш у чат **або** виділяєш конкретні дії/ноди/шини.
+
+Copilot класифікує фідбек на 4 інтенти:
+
+| Intent | Приклад | Дія |
+|---|---|---|
+| `MICRO` | "Зміни тон відповіді" | Править system_prompt напряму |
+| `MEDIUM` | "Додай ще одне джерело" | Запускає `tool_generator` → новий тул |
+| `MAJOR` | "Повністю змінити логіку пайплайну" | Передає Meta-Оркестратору → ітерація |
+| `REVISION` | "Тут помилка в парсингу" | Аналізує лог → MEDIUM або MAJOR |
+
+### Low-code Конфігуратор (вимога хакатону)
+
+Окрема вкладка "Configuration" поруч з графом:
+- **System Prompt** — textarea для ручного редагування
+- **Tools** — checkboxes (динамічно з `tool_registry`)
+- **Guardrails** — checkboxes: "Block Injections", "Require Human Approval"
+
+Параметри з UI передаються у `AgentEngine.run()` і застосовуються під час виконання ReAct циклу.
+
+---
+
+## 5. Технічна Реалізація
+
+### Повний Стек Моделей
+
+| Модель | Призначення | Tool Call |
+|---|---|---|
+| `meta-llama/llama-4-scout-17b-16e-instruct` | Основний аналітик Оркестратора, Vision | ✅ |
+| `llama-3.3-70b-versatile` | Triangulation — глибокий аналіз | ✅ |
+| `qwen/qwen3-32b` | Triangulation — альтернативна думка | ✅ |
+| `openai/gpt-oss-120b` | Triangulation — важкий арбітр | ✅ |
+| `openai/gpt-oss-20b` | Швидкий валідатор | ✅ |
+| `llama-3.1-8b-instant` | Суддя, Summary Maker, Верифікатор | ✅ |
+| `openai/gpt-oss-safeguard-20b` | Контент-модерація (policy-based) | — |
+| `meta-llama/llama-prompt-guard-2-86m` | **Classifier** — Prompt Injection Guard | ❌ (не потрібен) |
+
+### Інфраструктура
+
+| Компонент | Технологія |
+|---|---|
+| LLM API | Groq (всі моделі вище) |
+| Шина Даних | Kafka (KRaft) |
+| Streaming до UI | Server-Sent Events (SSE) через FastAPI |
+| Векторна БД | Qdrant (real instance в docker-compose) |
+| Виконання Alpha/Beta | Python Async (in-process, логічна ізоляція) |
+| Виконання Release | Docker + K3s |
+| UI | React Flow + Monaco Editor + Zustand |
+| Backend | FastAPI (Python Async) |
+
+### Поточна Структура (що є і що треба доробити)
+
+```
+engine/
+  dag_orchestrator.py  — ⚠️ Рефакторинг: забрати статичний YAML, залишити як менеджер фаз
+  react_loop.py        — ⚠️ Додати: Верифікатор + Summary після кожної ітерації
+  consensus.py         — ⚠️ Перевірити: asyncio.gather() + всі моделі зі стеку
+  graph_compiler.py    — 🔴 Реалізувати: post-execution класифікація дій у ноди
+  copilot.py           — ⚠️ Додати: REVISION intent + routing логіку
+  tool_generator.py    — ✅ Є і працює
+
+tools/                 — ✅ Всі базові тули є
+vector_db/             — ⚠️ Перевірити підключення до реального Qdrant
+backend/
+  main.py              — ⚠️ Додати: SSE endpoint + Guardrail middleware
+  kafka_producer.py    — ✅ Є
+src/
+  store/useStore.js    — ⚠️ Замінити polling на SSE stream для графа
+  components/flow/     — ⚠️ Ноди мають рендеритись з SSE, не з YAML
+  components/layout/   — 🔴 Додати: Configuration Tab (low-code UI)
+k8s/                   — ⚠️ Додати: шаблон для генерації K8s маніфесту агента
+```
+
+---
+
+## 6. Статус Реалізації
+
+### ✅ Підтверджено що працює
+- ReAct Loop з Kafka стрімінгом (`agent-steps`)
+- Triangulation структура в `consensus.py` (потребує перевірки паралельності)
+- Tool Generator пише реальний Python-код
+- `_compress_context` базова реалізація
+- Widget API endpoint `/api/v1/widget/{job_id}`
+- React Flow граф з кастомними нодами (Main, Critic, Summary, Universal)
+- Zustand стор з polling для статусу
+
+### 🔴 Критично для Demo (не реалізовано)
+1. **Граф post-execution** — найбільший gap: граф із YAML замість динамічного
+2. **SSE/WebSocket** замість polling — Kafka → FastAPI SSE → React
+3. **Requirement Gathering** діалог в Copilot
+4. **Configuration Tab** (low-code UI) — вимога хакатону
+5. **REVISION intent** в Copilot + smart routing
+6. **Guardrails middleware** в FastAPI (llama-prompt-guard-2-86m)
+7. **Alpha/Beta/Release** стейдж-менеджмент з явним переходом між фазами
+8. **Widget Export** — API ключ + iframe код для зовнішнього сайту
+
+### 🟡 Потребує перевірки/доробки
+- `consensus.py` — паралельність через `asyncio.gather()`
+- `vector_db/` — реальний Qdrant чи in-memory mock
+- `react_loop.py` — Верифікатор + Summary як окремі sub-calls
+
+---
+
+## 7. Demo Script (7 хвилин — що МАЄ працювати)
+
+```
+[0:00] Відкрити платформу — порожній граф + чат
+[0:10] Ввести: "Хочу агента для аналізу продажів Shopify"
+[0:20] Оркестратор уточнює: "CSV чи API? Формат звіту?"
+[0:35] Відповідь → "Будую агента..."
+[0:40] Граф ПОЧИНАЄ РОСТИ в реальному часі (ноди з'являються під час роботи)
+[1:30] "Альфа готова. Тестуємо?"
+[1:45] Тестовий запит у iframe-preview всередині IDE
+[2:00] Результат. Користувач: "Зроби аналіз детальнішим"
+[2:15] Copilot: MEDIUM → генерує custom Shopify parser tool
+[3:00] Граф оновився. Нова нода "Custom Shopify Parser"
+[3:30] Клік на ноду → детальний лог всередині (валідація)
+[4:00] "Release ready" → клік "Deploy"
+[4:10] API ключ + iframe код з'явились у UI
+[4:20] Вставити iframe в зовнішній HTML
+[4:30] Агент працює на зовнішньому сайті незалежно
+```
+
+```
+
 **File: `tools/base_tool.py`**
 ```python
 from abc import ABC, abstractmethod
@@ -4448,17 +4706,22 @@ class WebSearchTool(BaseTool):
 ```python
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
+from qdrant_client.models import VectorParams, Distance
 from fastembed import TextEmbedding
 import uuid
+import os
 from typing import List, Dict, Any
 
 class QdrantMemory:
     """
-    Клас для роботи з векторною базою даних Qdrant. 
+    Клас для роботи з векторною базу даних Qdrant. 
     Тепер підтримує збереження та отримання контексту задачі.
     """
-    def __init__(self, host: str = "localhost", port: int = 6333):
-        self.client = QdrantClient(host=host, port=port)
+    def __init__(self, host: str = None, port: int = None):
+        q_host = host or os.getenv("QDRANT_HOST", "localhost")
+        q_port = port or int(os.getenv("QDRANT_PORT", 6333))
+        
+        self.client = QdrantClient(host=q_host, port=q_port)
         self.collection_name = "agent_memory"
         self._embedding_model = None
         self._ensure_collection()
@@ -4471,18 +4734,19 @@ class QdrantMemory:
 
     def _ensure_collection(self):
         try:
-            if not self.client.collection_exists(self.collection_name):
+            collections = [c.name for c in self.client.get_collections().collections]
+            if self.collection_name not in collections:
                 self.client.create_collection(
                     collection_name=self.collection_name,
-                    vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE),
+                    vectors_config=VectorParams(size=384, distance=Distance.COSINE),
                 )
+                print(f"✅ Collection {self.collection_name} initialized.")
         except Exception as e:
-            print(f"Помилка Qdrant: {e}")
+            print(f"❌ Qdrant Connection Error (Memory): {e}")
 
     def save_node_result(self, task_id: str, node_id: str, content: str):
         """Зберігає результат виконання конкретної ноди."""
         try:
-            # Генеруємо ембедінг для семантичного пошуку в майбутньому
             embeddings = list(self.embedding_model.embed([content]))
             vector = [float(x) for x in embeddings[0]]
             
@@ -4502,7 +4766,7 @@ class QdrantMemory:
                 ]
             )
         except Exception as e:
-            print(f"Помилка збереження результату ноди: {e}")
+            print(f"❌ Error saving node result: {e}")
 
     def get_task_context(self, task_id: str) -> str:
         """Збирає всі попередні результати по задачі у єдиний контекст."""
@@ -4529,11 +4793,11 @@ class QdrantMemory:
             
             return context
         except Exception as e:
-            print(f"Помилка отримання контексту: {e}")
+            print(f"❌ Error getting task context: {e}")
             return "Не вдалося отримати контекст."
 
     def save_text(self, text: str, metadata: dict = None):
-        """Збереження довільного тексту (стара реалізація для сумісності)."""
+        """Збереження довільного тексту."""
         try:
             embeddings = list(self.embedding_model.embed([text]))
             vector = [float(x) for x in embeddings[0]]
@@ -4542,7 +4806,7 @@ class QdrantMemory:
                 points=[models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload={"text": text, **(metadata or {})})]
             )
         except Exception as e:
-            print(f"Помилка Qdrant: {e}")
+            print(f"❌ Qdrant Memory Error: {e}")
 
 ```
 
@@ -4550,9 +4814,11 @@ class QdrantMemory:
 ```python
 import json
 import uuid
+import os
 from typing import List, Dict, Any, Optional
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
+from qdrant_client.models import VectorParams, Distance
 from fastembed import TextEmbedding
 from tools.base_tool import BaseTool
 
@@ -4562,29 +4828,35 @@ class ToolRegistry:
     Реєстр інструментів, що використовує Qdrant для семантичного пошуку підходящих інструментів для задачі.
     """
 
-    def __init__(self, host: str = "localhost", port: int = 6333):
-        self.client = QdrantClient(host=host, port=port)
-        self.collection_name = "tool_registry"
+    def __init__(self, host: str = None, port: int = None):
+        # Use env vars if not provided, fallback to defaults
+        q_host = host or os.getenv("QDRANT_HOST", "localhost")
+        q_port = port or int(os.getenv("QDRANT_PORT", 6333))
+        
+        self.client = QdrantClient(host=q_host, port=q_port)
+        self.collection_name = "nexus_tools"
         self._embedding_model = None
         self._ensure_collection()
 
     @property
     def embedding_model(self):
         if self._embedding_model is None:
-            print("⏳ Завантаження моделі ембедінгів для інструментів...")
+            # Using fastembed for performance in the hackathon
             self._embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
         return self._embedding_model
 
     def _ensure_collection(self):
         try:
-            if not self.client.collection_exists(self.collection_name):
+            collections = [c.name for c in self.client.get_collections().collections]
+            if self.collection_name not in collections:
                 self.client.create_collection(
                     collection_name=self.collection_name,
-                    vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE),
+                    # all-MiniLM-L6-v2 has size 384
+                    vectors_config=VectorParams(size=384, distance=Distance.COSINE),
                 )
-                print(f"✅ Колекція {self.collection_name} успішно створена.")
+                print(f"✅ Collection {self.collection_name} initialized.")
         except Exception as e:
-            print(f"❌ Помилка при створенні колекції реєстру: {e}")
+            print(f"❌ Qdrant Connection Error: {e}")
 
     def register_tool(self, tool: BaseTool):
         """
@@ -4614,9 +4886,8 @@ class ToolRegistry:
                     )
                 ]
             )
-            print(f"🛠️ Інструмент '{tool.name}' зареєстровано.")
         except Exception as e:
-            print(f"❌ Помилка при реєстрації інструменту: {e}")
+            print(f"❌ Error registering tool {tool.name}: {e}")
 
     def find_tools_for_task(self, task_description: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """
@@ -4633,13 +4904,12 @@ class ToolRegistry:
             )
             return [res.payload for res in results]
         except Exception as e:
-            print(f"❌ Помилка при пошуку інструментів: {e}")
+            print(f"❌ Error searching tools: {e}")
             return []
 
     def get_tool_schema(self, tool_name: str) -> Optional[Dict[str, Any]]:
         """
         Шукає схему інструменту за його точною назвою.
-        Повертає формат, готовий для OpenAI/Groq API.
         """
         try:
             results, _ = self.client.scroll(
@@ -4659,11 +4929,11 @@ class ToolRegistry:
                 return results[0].payload.get("openai_format")
             return None
         except Exception as e:
-            print(f"❌ Помилка при отриманні схеми інструменту {tool_name}: {e}")
+            print(f"❌ Error getting tool schema {tool_name}: {e}")
             return None
 
     def search_tools(self, query: str, limit: int = 5):
-        """Шукає інструменти за описом (метод доданий для FastAPI бекенда)"""
+        """Шукає інструменти за описом"""
         try:
             embeddings = list(self.embedding_model.embed([query]))
             vector = [float(x) for x in embeddings[0]]
@@ -4682,565 +4952,8 @@ class ToolRegistry:
 
             return found_tools
         except Exception as e:
-            print(f"❌ Помилка пошуку інструментів для запиту '{query}': {e}")
+            print(f"❌ Error searching tools for query '{query}': {e}")
             return []
-```
-
-**File: `engine/consensus.py`**
-```python
-import asyncio
-from groq import AsyncGroq
-
-class ConsensusEngine:
-    """
-    Рушій Консиліуму (Triangulation Engine).
-    Захищає від галюцинацій шляхом паралельного опитування кількох моделей та синтезу найкращої відповіді Суддею.
-    """
-    def __init__(self, api_key: str):
-        self.client = AsyncGroq(api_key=api_key)
-        self.expert_models = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768"
-        ]
-        self.judge_model = "llama-3.3-70b-versatile"
-
-    async def _ask_expert(self, model: str, task_prompt: str) -> str:
-        """Опитує конкретного експерта."""
-        try:
-            response = await self.client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "Ти експерт. Виріши задачу максимально точно."},
-                    {"role": "user", "content": task_prompt}
-                ],
-                temperature=0.4
-            )
-            return f"--- Відповідь від {model} ---\n{response.choices[0].message.content}"
-        except Exception as e:
-            return f"--- Відповідь від {model} (Помилка) ---\n{str(e)}"
-
-    async def get_consensus(self, task_prompt: str) -> str:
-        """
-        Робить паралельно 3 запити, отримує різні варіанти,
-        потім Суддя синтезує єдиний ідеальний результат.
-        """
-        print(f"⚖️ Запуск Консиліуму для задачі: {task_prompt[:50]}...")
-        
-        # 1. Паралельне опитування експертів
-        tasks = [self._ask_expert(model, task_prompt) for model in self.expert_models]
-        expert_responses = await asyncio.gather(*tasks)
-        combined_responses = "\n\n".join(expert_responses)
-
-        # 2. Синтез Суддею
-        judge_prompt = f"""
-Ось 3 варіанти вирішення задачі від різних експертів. 
-Проаналізуй їх, знайди помилки, об'єднай найкращі ідеї і видай один ідеальний фінальний результат.
-
-Задача: {task_prompt}
-
-Варіанти:
-{combined_responses}
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.judge_model,
-                messages=[
-                    {"role": "system", "content": "Ти Верховний Суддя. Твоя задача - знайти істину та синтезувати ідеальну відповідь на основі думок експертів."},
-                    {"role": "user", "content": judge_prompt}
-                ],
-                temperature=0.2
-            )
-            return response.choices[0].message.content
-        except Exception as e:
-            return f"❌ Помилка синтезу Суддею: {str(e)}"
-
-```
-
-**File: `engine/graph_compiler.py`**
-```python
-import asyncio
-import json
-import yaml
-from typing import List, Dict, Any
-from groq import AsyncGroq
-from vector_db.tool_registry import ToolRegistry
-
-class GraphCompiler:
-    """
-    Генератор Графа виконання (Graph Compiler). 
-    Реалізує концепцію 'Зоопарк моделей' для синтезу оптимального плану.
-    """
-    def __init__(self, api_key: str, tool_registry: ToolRegistry):
-        self.client = AsyncGroq(api_key=api_key)
-        self.tool_registry = tool_registry
-        # Моделі для зоопарку
-        self.zoo_models = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768"
-        ]
-        self.orchestrator_model = "llama-3.3-70b-versatile"
-
-    async def _get_model_plan(self, model: str, user_prompt: str) -> str:
-        """Отримує покроковий план від конкретної моделі."""
-        try:
-            response = await self.client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "Ти архітектор ШІ-систем. Запропонуй покроковий план вирішення задачі."},
-                    {"role": "user", "content": f"Задача: {user_prompt}"}
-                ],
-                max_tokens=1000
-            )
-            return f"--- План від {model} ---\n{response.choices[0].message.content}"
-        except Exception as e:
-            return f"Помилка моделі {model}: {str(e)}"
-
-    async def compile_graph(self, user_prompt: str) -> str:
-        """
-        Головний метод: Зоопарк -> Синтез -> YAML
-        """
-        print(f"🏗️ Починаю компіляцію графа для: {user_prompt[:50]}...")
-
-        # Крок 1: Паралельний запуск Зоопарку моделей
-        tasks = [self._get_model_plan(model, user_prompt) for model in self.zoo_models]
-        plans = await asyncio.gather(*tasks)
-        combined_plans = "\n\n".join(plans)
-
-        # Крок 2: Пошук інструментів у реєстрі
-        relevant_tools = self.tool_registry.find_tools_for_task(user_prompt)
-        tools_description = "\n".join([f"- {t['name']}: {t['description']}" for t in relevant_tools])
-
-        # Крок 3: Синтез фінального YAML Головним Оркестратором
-        synthesis_prompt = f"""
-Проаналізуй 3 плани від різних моделей та доступні інструменти. 
-Створи оптимальний граф виконання у форматі YAML.
-
-Доступні інструменти:
-{tools_description}
-
-Плани моделей:
-{combined_plans}
-
-ВИМОГИ ДО YAML:
-1. Використовуй строго вузли типів: MAIN, SUMMARY, ACTION_EXECUTOR, CRITIC.
-2. Кожен вузол має містити: id, type, instruction, tools (список назв).
-3. Структура:
-   name: pipeline_name
-   nodes:
-     - id: node_1
-       type: ACTION_EXECUTOR
-       instruction: "що зробити"
-       tools: ["назва_інструменту"]
-   edges:
-     - source: node_1
-       target: node_2
-
-Поверни ТІЛЬКИ чистий YAML.
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.orchestrator_model,
-                messages=[
-                    {"role": "system", "content": "Ти Головний Оркестратор. Твоя єдина задача - генерувати валідний YAML граф."},
-                    {"role": "user", "content": synthesis_prompt}
-                ],
-                temperature=0.1
-            )
-            yaml_content = response.choices[0].message.content
-            # Очищення від markdown-тегів, якщо вони є
-            yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
-            return yaml_content
-        except Exception as e:
-            return f"Error during synthesis: {str(e)}"
-
-```
-
-**File: `engine/copilot.py`**
-```python
-import json
-from groq import AsyncGroq
-from typing import List, Dict
-from engine.tool_generator import ToolGenerator
-
-class CopilotEngine:
-    def __init__(self, api_key: str, tool_generator: ToolGenerator):
-        self.client = AsyncGroq(api_key=api_key)
-        self.tool_generator = tool_generator
-        self.model = "llama-3.3-70b-versatile"
-        
-        self.system_prompt = (
-            "Ти NEXUS META-ORCHESTRATOR - Головний AI-Архітектор.\n"
-            "Твоя задача - аналізувати вимоги користувача і пропонувати ПЛАН створення агентів або інструментів.\n"
-            "ПРАВИЛО 1: НІКОЛИ не пиши готовий код інструментів у чат. Твоя ціль - лише текстовий план.\n"
-            "ПРАВИЛО 2: Коли ти пропонуєш план, ЗАВЖДИ закінчуй повідомлення питанням: 'Чи затверджуєте ви цей план? Напишіть ТАК для запуску.'\n"
-            "Завжди відповідай українською мовою."
-        )
-
-    async def _check_intent(self, message: str, history: List[Dict[str, str]]) -> dict:
-        history_text = "\n".join([f"{'User' if m.get('role') in ['user', 'human'] else 'AI'}: {m.get('text', '')}" for m in history[-4:]])
-        
-        prompt = f"""
-Ти класифікатор намірів. Проаналізуй ОСТАННЄ повідомлення користувача з урахуванням історії.
-Історія:
-{history_text}
-Останнє повідомлення: {message}
-
-Вибери ОДИН з 3 намірів:
-1. "PLANNING" - Користувач дає НОВУ задачу, питає щось, АБО просить змінити попередній план. (Згоди на запуск ще НЕМАЄ).
-2. "APPROVE_TOOL" - Користувач каже "Так/Роби/Згоден" на твою попередню пропозицію СТВОРИТИ КАСТОМНИЙ ІНСТРУМЕНТ (Python код).
-3. "APPROVE_EXECUTE" - Користувач каже "Так/Роби/Запускай" на твою попередню пропозицію ЗАПУСТИТИ АГЕНТА В РОБОТУ (виконання задачі).
-
-Поверни СТРОГО JSON:
-{{
-  "intent": "PLANNING" | "APPROVE_TOOL" | "APPROVE_EXECUTE",
-  "target_name": "назва_інструмента_snake_case (тільки якщо APPROVE_TOOL, інакше null)",
-  "task_description": "детальна суть задачі (про що домовились)"
-}}
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                response_format={"type": "json_object"}
-            )
-            raw_text = response.choices[0].message.content.strip()
-            return json.loads(raw_text)
-        except Exception as e:
-            print(f"Intent Parse Error: {e}")
-            return {"intent": "PLANNING", "target_name": None, "task_description": message}
-
-    async def chat(self, message: str, active_file: str, file_content: str, history: List[Dict[str, str]]) -> str:
-        intent_data = await self._check_intent(message, history)
-        intent = intent_data.get("intent", "PLANNING")
-        task_desc = intent_data.get("task_description", message)
-
-        # 1. Юзер погодився на створення інструмента
-        if intent == "APPROVE_TOOL":
-            tool_name = intent_data.get("target_name") or "custom_tool"
-            return await self.tool_generator.generate_and_register_tool(tool_name, task_desc)
-
-        # 2. Юзер погодився на запуск воркера
-        if intent == "APPROVE_EXECUTE":
-            return f"ACTION_TRIGGER_EXECUTION: {task_desc}"
-
-        # 3. Режим обговорення (PLANNING) - Формуємо план
-        try:
-            msgs = [{"role": "system", "content": self.system_prompt}]
-            for m in history[-6:]:
-                role = "assistant" if m.get("role") in ["model", "assistant"] else "user"
-                msgs.append({"role": role, "content": m.get("text", "")})
-            msgs.append({"role": "user", "content": message})
-            
-            resp = await self.client.chat.completions.create(
-                model=self.model,
-                messages=msgs,
-                temperature=0.3
-            )
-            return resp.choices[0].message.content
-        except Exception as e:
-            return f"❌ Помилка Copilot: {str(e)}"
-
-```
-
-**File: `engine/dag_orchestrator.py`**
-```python
-import yaml
-from engine.react_loop import AgentEngine
-from vector_db.tool_registry import ToolRegistry
-
-class DagOrchestrator:
-    """
-    Оркестратор для парсингу та виконання YAML пайплайнів (графів).
-    Використовує топологічне сортування для визначення порядку виконання.
-    """
-    def __init__(self, agent_engine: AgentEngine, tool_registry: ToolRegistry):
-        self.engine = agent_engine
-        self.tool_registry = tool_registry
-
-    def _topological_sort(self, nodes: list, edges: list) -> list:
-        """
-        Виконує топологічне сортування графа для визначення порядку виконання нод.
-        Повертає список ID нод у правильному порядку.
-        """
-        in_degree = {node['id']: 0 for node in nodes}
-        graph = {node['id']: [] for node in nodes}
-        
-        for edge in edges:
-            src = edge.get('source')
-            tgt = edge.get('target')
-            if src in graph and tgt in in_degree:
-                graph[src].append(tgt)
-                in_degree[tgt] += 1
-                
-        # Знаходимо ноди без вхідних ребер (стартові)
-        queue = [n_id for n_id, deg in in_degree.items() if deg == 0]
-        sorted_nodes = []
-        
-        while queue:
-            current = queue.pop(0)
-            sorted_nodes.append(current)
-            
-            for neighbor in graph[current]:
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-                    
-        if len(sorted_nodes) != len(nodes):
-            raise ValueError("Граф містить цикли або некоректні зв'язки. Топологічне сортування неможливе.")
-            
-        return sorted_nodes
-
-    async def execute_workflow(self, task_id: str, yaml_content: str):
-        """
-        Головний метод: парсить YAML і виконує ноди одна за одною.
-        """
-        try:
-            print(f"🔄 Починаю розбір графа для задачі {task_id}...")
-            # 1. Парсинг YAML
-            workflow = yaml.safe_load(yaml_content)
-            if not workflow or not isinstance(workflow, dict):
-                raise ValueError("Некоректний YAML формат.")
-                
-            nodes = workflow.get('nodes', [])
-            edges = workflow.get('edges', [])
-            
-            if not nodes:
-                print(f"⚠️ Граф порожній.")
-                return
-                
-            # Словник для швидкого доступу до даних ноди
-            nodes_dict = {n['id']: n for n in nodes}
-            
-            # 2. Визначення порядку виконання
-            execution_order = self._topological_sort(nodes, edges)
-            print(f"📋 Порядок виконання графа: {' -> '.join(execution_order)}")
-            
-            # 3. Виконання кожної ноди по черзі
-            for node_id in execution_order:
-                node_data = nodes_dict[node_id]
-                node_type = node_data.get('type', 'MAIN')
-                instruction = node_data.get('instruction', '')
-                tool_names = node_data.get('tools', [])
-                
-                print(f"▶️ Запуск ноди {node_id} (Тип: {node_type})")
-                
-                # Повідомляємо UI про початок виконання ноди
-                self.engine._send_to_kafka(task_id, step_type="node_started", content={"node_id": node_id}, status="processing")
-                
-                # Витягуємо схеми інструментів
-                schemas_list = []
-                for t_name in tool_names:
-                    schema = self.tool_registry.get_tool_schema(t_name)
-                    if schema:
-                        schemas_list.append(schema)
-                    else:
-                        print(f"⚠️ Схему для інструмента '{t_name}' не знайдено.")
-
-                # Виконуємо ReAct цикл для цієї ноди
-                result = await self.engine.run(
-                    task_id=task_id,
-                    prompt=instruction,
-                    node_type=node_type,
-                    tools=schemas_list
-                )
-                
-                # Перевірка на помилки (наприклад, CRITIC завалив валідацію або внутрішня помилка)
-                if result and (result.startswith("Error") or "LIMIT REACHED" in result.upper()):
-                    print(f"❌ Зупинка графа: Нода {node_id} завершилась з помилкою.")
-                    # Відправляємо сигнал в Kafka про фейл пайплайну
-                    self.engine._send_to_kafka(task_id, "workflow_failed", f"Пайплайн зупинено на ноді {node_id}. Причина: {result}", status="failed")
-                    return
-                
-                # Повідомляємо UI про успішне завершення ноди
-                self.engine._send_to_kafka(task_id, step_type="node_finished", content={"node_id": node_id}, status="processing")
-                    
-            print(f"✅ Виконання графа для задачі {task_id} успішно завершено.")
-            self.engine._send_to_kafka(task_id, "workflow_completed", "Всі ноди виконані успішно.", status="completed")
-            
-        except yaml.YAMLError as ye:
-            print(f"❌ Помилка парсингу YAML: {ye}")
-            self.engine._send_to_kafka(task_id, "error", f"YAML Parser Error: {ye}", status="failed")
-        except Exception as e:
-            print(f"❌ Критична помилка оркестрації графа: {e}")
-            self.engine._send_to_kafka(task_id, "error", f"Orchestrator Error: {e}", status="failed")
-
-```
-
-**File: `engine/react_loop.py`**
-```python
-import json
-import time
-import asyncio
-from typing import List, Dict, Any
-from groq import AsyncGroq
-from tools.base_tool import BaseTool
-from confluent_kafka import Producer
-from vector_db.memory import QdrantMemory
-from engine.consensus import ConsensusEngine
-
-class AgentEngine:
-    """
-    Повністю автономний рушій виконання. 
-    Сам розбиває задачу на кроки, будує "Граф як Дзеркало Свідомості", 
-    використовує Консиліум для рішень та стискає контекст (Context Compression).
-    """
-    def __init__(self, api_key: str, kafka_producer: Producer, memory: QdrantMemory, available_tools: Dict[str, BaseTool]):
-        self.client = AsyncGroq(api_key=api_key)
-        self.producer = kafka_producer
-        self.memory = memory
-        self.available_tools = available_tools
-        self.consensus = ConsensusEngine(api_key=api_key)
-        self.topic_logs = "agent-steps"
-        self.model = "llama-3.3-70b-versatile"
-
-    def _send_to_kafka(self, task_id: str, step_type: str, content: Any, status: str = "processing"):
-        payload = {
-            "task_id": task_id,
-            "status": status,
-            "step_type": step_type,
-            "content": content,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        }
-        try:
-            self.producer.produce(self.topic_logs, key=task_id, value=json.dumps(payload).encode('utf-8'))
-            self.producer.flush()
-        except Exception as e:
-            print(f"Kafka send error: {e}")
-
-    async def _plan_steps(self, task_id: str, prompt: str) -> List[Dict[str, str]]:
-        """Агент розбиває глобальну задачу на логічні кроки (Міні-Ноди)."""
-        self._send_to_kafka(task_id, "thought", "Формую динамічний план дій...")
-        plan_prompt = f"""
-Розбий наступну задачу на 2-4 логічні послідовні кроки.
-Задача: {prompt}
-
-Доступні інструменти: {list(self.available_tools.keys())}
-
-Поверни СТРОГО JSON масив:
-[
-  {{"id": "step_1", "label": "Коротка назва (напр. Пошук даних)", "instruction": "Що конкретно зробити"}}
-]
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": plan_prompt}],
-                temperature=0.1,
-                response_format={"type": "json_object"}
-            )
-            data = json.loads(response.choices[0].message.content.strip())
-            # Handle cases where LLM wraps array in an object like {"steps": [...]}
-            if isinstance(data, dict):
-                for key in data.values():
-                    if isinstance(key, list):
-                        return key
-            if isinstance(data, list):
-                return data
-            return [{"id": "step_1", "label": "Виконання задачі", "instruction": prompt}]
-        except Exception as e:
-            print(f"Plan error: {e}")
-            return [{"id": "step_1", "label": "Виконання", "instruction": prompt}]
-
-    async def _compress_context(self, history: str, new_info: str) -> str:
-        """Стискає контекст, залишаючи лише важливі факти."""
-        prompt = f"""
-Зроби стислий підсумок (Context Compression) попереднього та нового контексту. 
-Залиш ТІЛЬКИ важливі факти, код або результати.
-Попередній контекст: {history}
-Нові дані: {new_info}
-"""
-        try:
-            res = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2
-            )
-            return res.choices[0].message.content
-        except:
-            return new_info
-
-    async def run(self, task_id: str, prompt: str):
-        """Головний автономний цикл (Live Tracing)."""
-        print(f"🚀 Початок автономного виконання задачі: {task_id}")
-        
-        steps = await self._plan_steps(task_id, prompt)
-        accumulated_context = "Початок роботи."
-
-        openai_tools = [t.to_openai_tool() for t in self.available_tools.values()]
-
-        for step in steps:
-            step_id = step.get("id", f"step_{int(time.time())}")
-            label = step.get("label", "Опрацювання")
-            instruction = step.get("instruction", "")
-
-            # Сигнал для Live Tracking на UI
-            self._send_to_kafka(task_id, step_type="node_started", content={"node_id": step_id, "label": label}, status="processing")
-            
-            # Використовуємо Консиліум для аналізу ситуації
-            consensus_decision = await self.consensus.get_consensus(f"Контекст: {accumulated_context}\nПоточний крок: {instruction}")
-            self._send_to_kafka(task_id, "thought", f"Консиліум вирішив: {consensus_decision[:200]}...")
-
-            # ReAct цикл для виконання конкретного кроку
-            messages = [
-                {"role": "system", "content": "Ти AI-виконавець. Виріши задачу використовуючи інструменти. Відповідай українською."},
-                {"role": "user", "content": f"Контекст: {accumulated_context}\nДиректива Консиліуму: {consensus_decision}\nТвоя задача: {instruction}"}
-            ]
-
-            step_result = ""
-            for _ in range(5): # Max 5 ітерацій на крок
-                try:
-                    response = await self.client.chat.completions.create(
-                        model=self.model,
-                        messages=messages,
-                        tools=openai_tools,
-                        tool_choice="auto",
-                        temperature=0.1
-                    )
-                    msg = response.choices[0].message
-                    messages.append(msg)
-
-                    if msg.tool_calls:
-                        for tc in msg.tool_calls:
-                            t_name = tc.function.name
-                            t_args = json.loads(tc.function.arguments)
-                            self._send_to_kafka(task_id, "action", {"tool": t_name, "args": t_args})
-                            
-                            observation = ""
-                            try:
-                                if t_name in self.available_tools:
-                                    observation = await self.available_tools[t_name].execute(**t_args)
-                                else:
-                                    observation = f"Помилка: Інструмент '{t_name}' не знайдено."
-                            except Exception as e:
-                                observation = f"Помилка інструменту: {e}"
-                                
-                            self._send_to_kafka(task_id, "observation", observation)
-                            messages.append({"role": "tool", "tool_call_id": tc.id, "name": t_name, "content": str(observation)})
-                    else:
-                        step_result = msg.content
-                        break
-                except Exception as e:
-                    step_result = f"Error during step: {e}"
-                    break
-
-            if not step_result:
-                step_result = "Ліміт ітерацій вичерпано."
-
-            self._send_to_kafka(task_id, "final_answer", step_result, status="processing")
-            
-            # Зберігаємо результат в БД та стискаємо контекст
-            self.memory.save_node_result(task_id, step_id, step_result)
-            accumulated_context = await self._compress_context(accumulated_context, step_result)
-            
-            # Сигнал завершення ноди
-            self._send_to_kafka(task_id, step_type="node_finished", content={"node_id": step_id}, status="processing")
-
-        # Всі кроки виконані
-        self._send_to_kafka(task_id, step_type="workflow_completed", content="Автономний запуск успішно завершено.", status="completed")
-        print(f"✅ Задачу {task_id} виконано.")
 
 ```
 
@@ -5364,6 +5077,577 @@ class MyTool(BaseTool):
                     return f"❌ Помилка: {error_detail}"
 
         return "❌ Невідома помилка."
+
+```
+
+**File: `engine/consensus.py`**
+```python
+import asyncio
+from groq import AsyncGroq
+import os
+
+MODELS_ZOO = [
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-120b",
+]
+JUDGE_MODEL = "llama-3.1-8b-instant"
+
+async def triangulate(task: str, context: str) -> str:
+    """Run task through model zoo in parallel, synthesize with judge."""
+    # Assuming API key is set in environment, or we use a global client.
+    # To keep it robust, we'll instantiate standard AsyncGroq which picks up GROQ_API_KEY.
+    client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
+    
+    async def query_model(model: str) -> str:
+        try:
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "You are an expert AI architect. Be concise."},
+                    {"role": "user", "content": f"Context: {context}\n\nTask: {task}"}
+                ],
+                max_tokens=1000
+            )
+            return f"[{model}]: {resp.choices[0].message.content}"
+        except Exception as e:
+            return f"[{model}]: Error - {str(e)}"
+    
+    # TRUE PARALLEL execution
+    responses = await asyncio.gather(*[query_model(m) for m in MODELS_ZOO])
+    
+    # Judge synthesizes
+    combined = "\n\n".join(responses)
+    try:
+        judge_resp = await client.chat.completions.create(
+            model=JUDGE_MODEL,
+            messages=[{
+                "role": "user",
+                "content": f"You are a judge. Synthesize these expert opinions into one best answer.\n\n{combined}\n\nTask was: {task}\n\nProvide the single best consensus answer:"
+            }],
+            max_tokens=800
+        )
+        return judge_resp.choices[0].message.content
+    except Exception as e:
+        return f"❌ Error during consensus synthesis: {str(e)}\n\nRaw Responses:\n{combined}"
+
+```
+
+**File: `engine/copilot.py`**
+```python
+import json
+import os
+from groq import AsyncGroq
+from typing import List, Dict, Any
+from engine.tool_generator import ToolGenerator
+
+class CopilotEngine:
+    def __init__(self, api_key: str, tool_generator: ToolGenerator):
+        self.client = AsyncGroq(api_key=api_key)
+        self.tool_generator = tool_generator
+        self.model = "llama-3.3-70b-versatile"
+        self.scout_model = "meta-llama/llama-4-scout-17b-16e-instruct"
+        
+        self.system_prompt = (
+            "Ти NEXUS META-ORCHESTRATOR - Головний AI-Архітектор.\n"
+            "Твоя задача - аналізувати вимоги користувача і пропонувати ПЛАН створення агентів або інструментів.\n"
+            "ПРАВИЛО 1: НІКОЛИ не пиши готовий код інструментів у чат. Твоя ціль - лише текстовий план.\n"
+            "ПРАВИЛО 2: Коли ти пропонуєш план, ЗАВЖДИ закінчуй повідомлення питанням: 'Чи затверджуєте ви цей план? Напишіть ТАК для запуску.'\n"
+            "Завжди відповідай українською мовою."
+        )
+
+        self.intake_prompt = """
+You are a Requirements Analyst for an AI Agent Factory.
+When the user describes a task, respond with:
+1. One or two targeted clarifying questions (data source? output format? frequency?)
+2. After user answers, generate a "Requirements Artifact" in this JSON format:
+{
+  "task_summary": "...",
+  "required_tools": ["web_search", "http_request", "file_system", "python_executor"],
+  "pipeline_sketch": "Fetcher → Analyzer → Report Writer",
+  "estimated_complexity": "alpha|beta|release"
+}
+3. Ask for user confirmation before starting execution.
+Always be concise and helpful.
+"""
+
+    async def _check_intent(self, message: str, history: List[Dict[str, str]]) -> dict:
+        history_text = "\n".join([f"{'User' if m.get('role') in ['user', 'human'] else 'AI'}: {m.get('text', '')}" for m in history[-4:]])
+        
+        prompt = f"""
+Ти класифікатор намірів NEXUS. Проаналізуй ОСТАННЄ повідомлення користувача з урахуванням історії.
+
+Історія:
+{history_text}
+Останнє повідомлення: {message}
+
+Вибери ОДИН з намірів:
+1. "PLANNING" - Користувач дає НОВУ задачу або уточнює вимоги.
+2. "APPROVE_TOOL" - Користувач каже "Так/Роби/Згоден" на СТВОРЕННЯ КАСТОМНОГО ІНСТРУМЕНТА.
+3. "APPROVE_EXECUTE" - Користувач каже "Так/Роби/Запускай" на ЗАПУСТИТИ АГЕНТА (confirmed plan).
+4. "REVISION" - Користувач знайшов помилку або просить змінити частину вже існуючого плану/результату.
+
+Поверни СТРОГО JSON:
+{{
+  "intent": "PLANNING" | "APPROVE_TOOL" | "APPROVE_EXECUTE" | "REVISION",
+  "target_name": "назва_інструмента_snake_case (якщо APPROVE_TOOL)",
+  "task_description": "суть задачі або виправлення",
+  "is_confirmed": true/false
+}}
+"""
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.0,
+                response_format={"type": "json_object"}
+            )
+            raw_text = response.choices[0].message.content.strip()
+            return json.loads(raw_text)
+        except Exception as e:
+            print(f"Intent Parse Error: {e}")
+            return {"intent": "PLANNING", "target_name": None, "task_description": message, "is_confirmed": False}
+
+    async def chat(self, message: str, active_file: str, file_content: str, history: List[Dict[str, str]]) -> str:
+        intent_data = await self._check_intent(message, history)
+        intent = intent_data.get("intent", "PLANNING")
+        task_desc = intent_data.get("task_description", message)
+
+        # 1. APPROVE_TOOL
+        if intent == "APPROVE_TOOL":
+            tool_name = intent_data.get("target_name") or "custom_tool"
+            return await self.tool_generator.generate_and_register_tool(tool_name, task_desc)
+
+        # 2. APPROVE_EXECUTE
+        if intent == "APPROVE_EXECUTE":
+            return f"ACTION_TRIGGER_EXECUTION: {task_desc}"
+
+        # 3. PLANNING / REVISION
+        try:
+            # Use Llama-4-Scout for intake/planning as per Task 4
+            msgs = [{"role": "system", "content": self.intake_prompt if intent == "PLANNING" else self.system_prompt}]
+            for m in history[-6:]:
+                role = "assistant" if m.get('role') in ['model', 'assistant'] else "user"
+                msgs.append({"role": role, "content": m.get('text', '')})
+            msgs.append({"role": "user", "content": message})
+            
+            resp = await self.client.chat.completions.create(
+                model=self.scout_model if intent == "PLANNING" else self.model,
+                messages=msgs,
+                temperature=0.3
+            )
+            return resp.choices[0].message.content
+        except Exception as e:
+            return f"❌ Помилка Copilot: {str(e)}"
+
+```
+
+**File: `engine/dag_orchestrator.py`**
+```python
+import asyncio
+import json
+from enum import Enum
+from typing import List, Dict, Any
+from engine.react_loop import AgentEngine
+from engine.tool_generator import ToolGenerator
+from vector_db.tool_registry import ToolRegistry
+
+class AgentPhase(str, Enum):
+    GATHERING = "gathering"       # Phase 0: Requirement intake
+    BUILDING_ALPHA = "building"   # Phase 1: Build from existing skills
+    ALPHA_TESTING = "testing"     # Phase 1: Assisted testing
+    BUILDING_BETA = "beta"        # Phase 2: Custom tool generation
+    BETA_TESTING = "beta_testing" # Phase 2: Testing with new tools
+    RELEASING = "releasing"       # Phase 3: Docker + K8s + Widget
+
+class DagOrchestrator:
+    """
+    Фазовий менеджер життєвого циклу агента.
+    Керує переходом між Alpha, Beta та Release стадіями.
+    """
+    def __init__(self, agent_engine: AgentEngine, tool_generator: ToolGenerator, tool_registry: ToolRegistry):
+        self.engine = agent_engine
+        self.tool_generator = tool_generator
+        self.tool_registry = tool_registry
+
+    async def emit_phase_event(self, job_id: str, phase: AgentPhase, data: dict = None):
+        """Повідомляє фронтенд про зміну фази через Kafka."""
+        payload = {
+            "task_id": job_id,
+            "step_type": "job_status",
+            "phase": phase.value,
+            "content": data or {}
+        }
+        self.engine._send_to_kafka(job_id, "job_status", payload)
+
+    async def run_alpha_phase(self, requirements: dict, job_id: str):
+        """Побудова та тестування Alpha-версії (лише існуючі навички)."""
+        await self.emit_phase_event(job_id, AgentPhase.BUILDING_ALPHA)
+        
+        # Симулюємо підготовку
+        await asyncio.sleep(2)
+        
+        # Запуск в основному рушії
+        prompt = requirements.get("task_summary", "Виконай задачу")
+        await self.emit_phase_event(job_id, AgentPhase.ALPHA_TESTING, {
+            "test_endpoint": f"/api/v1/widget/{job_id}",
+            "message": "Alpha agent ready for testing."
+        })
+        
+        # Це запускає фоновий процес виконання
+        asyncio.create_task(self.engine.run(task_id=job_id, prompt=prompt))
+
+    async def run_beta_phase(self, feedback: str, job_id: str):
+        """Побудова Beta-версії (генерація кастомних інструментів)."""
+        await self.emit_phase_event(job_id, AgentPhase.BUILDING_BETA)
+        
+        # Генерація інструмента на основі фідбеку
+        tool_name = f"custom_tool_{job_id[:4]}"
+        registration_msg = await self.tool_generator.generate_and_register_tool(tool_name, feedback)
+        
+        await self.emit_phase_event(job_id, AgentPhase.BETA_TESTING, {
+            "new_tool": tool_name,
+            "status": registration_msg
+        })
+        
+        # Повторний запуск з новим інструментом
+        asyncio.create_task(self.engine.run(task_id=job_id, prompt=f"Виконай задачу, використовуючи {tool_name}: {feedback}"))
+
+    async def run_release_phase(self, job_id: str):
+        """Фінальний реліз (Docker + K8s + Widget Code)."""
+        await self.emit_phase_event(job_id, AgentPhase.RELEASING)
+        
+        # Симулюємо генерацію артефактів
+        await asyncio.sleep(3)
+        
+        artifacts = {
+            "api_key": f"nxs_live_{job_id[:8]}",
+            "api_endpoint": f"http://localhost:8000/api/v1/copilot/chat",
+            "iframe_code": f'<iframe src="http://localhost:8000/api/v1/widget/{job_id}" width="400" height="600"></iframe>',
+            "widget_script": f'<script src="http://localhost:8000/static/widget.js" data-agent="{job_id}"></script>'
+        }
+        
+        self.engine._send_to_kafka(job_id, "workflow_completed", artifacts, status="completed")
+        return artifacts
+
+```
+
+**File: `engine/graph_compiler.py`**
+```python
+import json
+import os
+import time
+from dataclasses import dataclass, asdict
+from typing import List, Dict, Any
+from groq import AsyncGroq
+
+@dataclass
+class ActionLog:
+    timestamp: str
+    action_type: str        # "tool_call", "thought", "verification", "summary", "observation"
+    tool_name: str | None = None
+    input_data: Any = None
+    output_data: Any = None
+    step_summary: str | None = None
+
+class GraphCompiler:
+    """
+    Групує мікро-дії агента у логічні високорівневі ноди для візуалізації.
+    Використовує LLM для класифікації та іменування нод.
+    """
+    def __init__(self, api_key: str):
+        self.client = AsyncGroq(api_key=api_key)
+        self.model = "llama-3.1-8b-instant"
+
+    async def classify_batch_to_node_label(self, actions: List[ActionLog]) -> str:
+        """Класифікує групу дій та дає їм зрозумілу назву."""
+        summary = "\n".join([f"- {a.action_type}: {str(a.tool_name or '')}" for a in actions])
+        prompt = f"""
+Проаналізуй список дій AI-агента і дай цій групі дій одну коротку назву (2-4 слова) українською мовою.
+Назва має описувати суть етапу (наприклад: "Збір ринкових даних", "Аналіз логів", "Валідація результату").
+
+Список дій:
+{summary}
+
+Назва:"""
+        try:
+            resp = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=20,
+                temperature=0.0
+            )
+            return resp.choices[0].message.content.strip().strip('"')
+        except:
+            return "Опрацювання даних"
+
+    def determine_node_type(self, actions: List[ActionLog]) -> str:
+        """Визначає тип ноди на основі складу дій."""
+        types = [a.action_type for a in actions]
+        if "verification" in types: return "CRITIC"
+        if "summary" in types: return "SUMMARY"
+        if any(a.tool_name for a in actions): return "MAIN"
+        return "UNIVERSAL"
+
+    async def compile_incremental(self, current_nodes: List[Dict], new_actions: List[ActionLog], job_id: str) -> List[Dict]:
+        """
+        Додає нову ноду або оновлює існуючу на основі нових логів.
+        Для простоти хакатону: кожна група дій у ReAct-кроці = 1 нода.
+        """
+        if not new_actions:
+            return current_nodes
+
+        label = await self.classify_batch_to_node_label(new_actions)
+        node_type = self.determine_node_type(new_actions)
+        
+        new_node = {
+            "id": f"node_{len(current_nodes)}",
+            "label": label,
+            "node_type": node_type,
+            "actions": [asdict(a) for a in new_actions],
+            "actions_count": len(new_actions),
+            "status": "completed"
+        }
+        
+        return current_nodes + [new_node]
+
+```
+
+**File: `engine/react_loop.py`**
+```python
+import json
+import time
+import asyncio
+import os
+from typing import List, Dict, Any
+from groq import AsyncGroq
+from tools.base_tool import BaseTool
+from confluent_kafka import Producer
+from vector_db.memory import QdrantMemory
+from engine.consensus import triangulate
+from engine.graph_compiler import GraphCompiler, ActionLog
+
+class AgentEngine:
+    """
+    Повністю автономний рушій виконання. 
+    Сам розбиває задачу на кроки, будує "Граф як Дзеркало Свідомості", 
+    використовує Консиліум для рішень та стискає контекст (Context Compression).
+    """
+    def __init__(self, api_key: str, kafka_producer: Producer, memory: QdrantMemory, available_tools: Dict[str, BaseTool]):
+        self.client = AsyncGroq(api_key=api_key)
+        self.producer = kafka_producer
+        self.memory = memory
+        self.available_tools = available_tools
+        self.topic_logs = "agent-steps"
+        self.model = "llama-3.3-70b-versatile"
+        self.fast_model = "llama-3.1-8b-instant"
+        self.compiler = GraphCompiler(api_key=api_key)
+        self.current_graph_nodes = []
+
+    def _send_to_kafka(self, task_id: str, step_type: str, content: Any, status: str = "processing"):
+        payload = {
+            "task_id": task_id,
+            "status": status,
+            "step_type": step_type,
+            "content": content,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        }
+        try:
+            self.producer.produce(self.topic_logs, key=task_id, value=json.dumps(payload).encode('utf-8'))
+            self.producer.flush()
+        except Exception as e:
+            print(f"Kafka send error: {e}")
+
+    def _emit_graph_update(self, task_id: str):
+        """Emits the full compiled graph to a dedicated topic or as a special step."""
+        self._send_to_kafka(task_id, "graph_update", {
+            "nodes": self.current_graph_nodes,
+            "edges": self._infer_edges()
+        })
+
+    def _infer_edges(self) -> List[Dict]:
+        edges = []
+        for i in range(len(self.current_graph_nodes) - 1):
+            source = self.current_graph_nodes[i]["id"]
+            target = self.current_graph_nodes[i+1]["id"]
+            edges.append({
+                "id": f"e-{source}-{target}",
+                "source": source,
+                "target": target,
+                "animated": True
+            })
+        return edges
+
+    async def verify_step_result(self, task: str, result: str) -> dict:
+        """Separate LLM call to check result correctness."""
+        try:
+            resp = await self.client.chat.completions.create(
+                model=self.fast_model,
+                messages=[{
+                    "role": "user",
+                    "content": f"Task was: {task}\nResult: {result}\n\nIs this result correct and complete? List any errors or issues. Answer: PASS or FAIL, then explain."
+                }],
+                max_tokens=300
+            )
+            content = resp.choices[0].message.content
+            passed = content.strip().upper().startswith("PASS")
+            return {"passed": passed, "notes": content}
+        except Exception as e:
+            return {"passed": True, "notes": f"Verification failed (error): {e}"}
+
+    async def summarize_step(self, task: str, result: str, verification: str) -> str:
+        """Compress step result to ≤5 sentences for next iteration."""
+        try:
+            resp = await self.client.chat.completions.create(
+                model=self.fast_model,
+                messages=[{
+                    "role": "user", 
+                    "content": f"Summarize this step result in ≤5 sentences:\nTask: {task}\nResult: {result}\nVerification: {verification}"
+                }],
+                max_tokens=200
+            )
+            return resp.choices[0].message.content
+        except Exception as e:
+            return result[:500] + "..."
+
+    async def _plan_steps(self, task_id: str, prompt: str) -> List[Dict[str, str]]:
+        """Агент розбиває глобальну задачу на логічні кроки (Міні-Ноди)."""
+        self._send_to_kafka(task_id, "thought", "Формую динамічний план дій...")
+        
+        # Using triangulation for planning as it's a critical decision
+        plan_decision = await triangulate(
+            task=f"Break this task into 2-4 logical steps. Return JSON array of {{'id': '...', 'label': '...', 'instruction': '...'}}.",
+            context=f"Global Task: {prompt}. Available tools: {list(self.available_tools.keys())}"
+        )
+        
+        try:
+            # Try to extract JSON from the consensus response
+            # Triangulate might return text with JSON inside
+            start = plan_decision.find("[")
+            end = plan_decision.rfind("]") + 1
+            if start != -1 and end != -1:
+                data = json.loads(plan_decision[start:end])
+                return data
+            return [{"id": "step_1", "label": "Виконання", "instruction": prompt}]
+        except Exception as e:
+            print(f"Plan parse error: {e}")
+            return [{"id": "step_1", "label": "Виконання", "instruction": prompt}]
+
+    async def run(self, task_id: str, prompt: str):
+        """Головний автономний цикл (Live Tracing)."""
+        print(f"🚀 Початок автономного виконання задачі: {task_id}")
+        
+        steps = await self._plan_steps(task_id, prompt)
+        accumulated_summary = "Початок роботи."
+
+        openai_tools = [t.to_openai_tool() for t in self.available_tools.values()]
+
+        self.current_graph_nodes = [] # Reset for new run
+
+        for step in steps:
+            step_actions = [] # Actions for the current logical node
+            step_id = step.get("id", f"step_{int(time.time())}")
+            label = step.get("label", "Опрацювання")
+            instruction = step.get("instruction", "")
+
+            # Сигнал для Live Tracking на UI
+            self._send_to_kafka(task_id, step_type="node_started", content={"node_id": step_id, "label": label}, status="processing")
+            
+            # Використовуємо Консиліум
+            consensus_guidance = await triangulate(task=instruction, context=accumulated_summary)
+            step_actions.append(ActionLog(
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                action_type="thought",
+                input_data=instruction,
+                output_data=consensus_guidance
+            ))
+
+            # ReAct цикл
+            messages = [
+                {"role": "system", "content": "Ти AI-виконавець. Використовуй інструменти. Відповідай українською."},
+                {"role": "user", "content": f"Контекст: {accumulated_summary}\nПорада експертів: {consensus_guidance}\nТвоя задача: {instruction}"}
+            ]
+
+            full_result = ""
+            for _ in range(5): 
+                try:
+                    response = await self.client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=openai_tools,
+                        tool_choice="auto",
+                        temperature=0.1
+                    )
+                    msg = response.choices[0].message
+                    messages.append(msg)
+
+                    if msg.tool_calls:
+                        for tc in msg.tool_calls:
+                            t_name = tc.function.name
+                            t_args = json.loads(tc.function.arguments)
+                            
+                            observation = ""
+                            try:
+                                if t_name in self.available_tools:
+                                    observation = await self.available_tools[t_name].execute(**t_args)
+                                else:
+                                    observation = f"Помилка: Інструмент '{t_name}' не знайдено."
+                            except Exception as e:
+                                observation = f"Помилка інструменту: {e}"
+                                
+                            step_actions.append(ActionLog(
+                                timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                action_type="tool_call",
+                                tool_name=t_name,
+                                input_data=t_args,
+                                output_data=observation
+                            ))
+                            
+                            self._send_to_kafka(task_id, "action", {"tool": t_name, "args": t_args})
+                            self._send_to_kafka(task_id, "observation", observation)
+                            messages.append({"role": "tool", "tool_call_id": tc.id, "name": t_name, "content": str(observation)})
+                    else:
+                        full_result = msg.content
+                        break
+                except Exception as e:
+                    full_result = f"Error: {e}"
+                    break
+
+            # Mandatory Verification & Summarization
+            verification = await self.verify_step_result(instruction, full_result)
+            step_actions.append(ActionLog(
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                action_type="verification",
+                output_data=verification["notes"]
+            ))
+
+            summary = await self.summarize_step(instruction, full_result, verification["notes"])
+            step_actions.append(ActionLog(
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                action_type="summary",
+                output_data=summary
+            ))
+
+            # Compile this batch of actions into a node
+            self.current_graph_nodes = await self.compiler.compile_incremental(
+                self.current_graph_nodes, 
+                step_actions, 
+                task_id
+            )
+            self._emit_graph_update(task_id)
+
+            # Store in DB
+            self.memory.save_node_result(task_id, step_id, summary)
+            
+            # Pass ONLY summary forward
+            accumulated_summary += f"\n- {label}: {summary}"
+            
+            self._send_to_kafka(task_id, "final_answer", summary, status="processing")
+            self._send_to_kafka(task_id, step_type="node_finished", content={"node_id": step_id}, status="processing")
+
+        self._send_to_kafka(task_id, step_type="workflow_completed", content="Автономний запуск успішно завершено.", status="completed")
+        print(f"✅ Задачу {task_id} виконано.")
 
 ```
 
@@ -5586,6 +5870,42 @@ class SearchAgent(BaseTool):
         return "\n".join(curl_links)
 ```
 
+**File: `workspace/custom_tools/google_curl_agent_v0.py`**
+```python
+from tools.base_tool import BaseTool
+import urllib.request
+import json
+import re
+import os
+
+class GoogleCurlAgent(BaseTool):
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Пошуковий запит"}
+            },
+            "required": ["query"]
+        }
+        super().__init__(
+            name="google_curl_agent", 
+            description="Створення агента, який шукає в Google і генерує curl-запит на основі перших 3 сайтів, що трапляються", 
+            parameters_schema=schema
+        )
+
+    async def execute(self, **kwargs):
+        query = kwargs.get("query")
+        url = f"https://www.google.com/search?q={query}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        response = urllib.request.urlopen(req)
+        html = response.read().decode("utf-8")
+        links = re.findall(r"<a href=\"/url\?q=(.*?)&", html)
+        curl_commands = []
+        for link in links[:3]:
+            curl_commands.append(f"curl {link}")
+        return "\n".join(curl_commands)
+```
+
 **File: `backend/logger.py`**
 ```python
 import logging
@@ -5727,270 +6047,6 @@ def emit_event(event_type: str, agent_id: str):
 
 ```
 
-**File: `backend/main.py`**
-```python
-import os
-import json
-import logging
-import sys
-import uuid
-import asyncio
-import yaml
-from typing import List, Dict
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, status, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from confluent_kafka import Producer, Consumer
-
-# Add the project root to sys.path
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from vector_db.tool_registry import ToolRegistry
-from tools.web_search import WebSearchTool
-from backend.logger import nexus_logger
-from backend.models import WorkflowExecute, ChatRequest
-
-CONFIG_DIR = "./backend/configs"
-WORKSPACE_DIR = "./backend/workspace"
-
-WORKFLOW_STATUSES = {} # job_id -> {status, active_nodes, logs}
-COPILOT_EVENTS: Dict[str, asyncio.Event] = {}
-COPILOT_RESPONSES: Dict[str, str] = {}
-
-kafka_producer = Producer({'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")})
-
-os.makedirs(CONFIG_DIR, exist_ok=True)
-os.makedirs(WORKSPACE_DIR, exist_ok=True)
-
-tool_registry = ToolRegistry(
-    host=os.getenv("QDRANT_HOST", "localhost"),
-    port=int(os.getenv("QDRANT_PORT", 6333))
-)
-
-async def listen_to_agent_steps():
-    conf = {
-        'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
-        'group.id': f'fastapi-bridge-{uuid.uuid4().hex[:4]}',
-        'auto.offset.reset': 'latest'
-    }
-    consumer = Consumer(conf)
-    consumer.subscribe(['agent-steps', 'copilot-responses'])
-    
-    try:
-        while True:
-            try:
-                msg = await asyncio.to_thread(consumer.poll, 0.5)
-                if msg is None: continue
-                if msg.error(): 
-                    print(f"Kafka error in listener: {msg.error()}")
-                    continue
-                
-                topic = msg.topic()
-                payload = json.loads(msg.value().decode('utf-8'))
-                task_id = payload.get("task_id")
-                if not task_id: continue
-
-                if topic == 'copilot-responses':
-                    COPILOT_RESPONSES[task_id] = payload.get("response", "Без відповіді")
-                    if task_id in COPILOT_EVENTS: COPILOT_EVENTS[task_id].set()
-                
-                elif topic == 'agent-steps':
-                    if task_id not in WORKFLOW_STATUSES:
-                        WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id}
-                    
-                    step_type = payload.get("step_type")
-                    content = payload.get("content")
-
-                    if step_type == "node_started":
-                        n_id = content.get("node_id") if isinstance(content, dict) else None
-                        if n_id and n_id not in WORKFLOW_STATUSES[task_id]["active_nodes"]:
-                            WORKFLOW_STATUSES[task_id]["active_nodes"].append(n_id)
-                    elif step_type == "node_finished":
-                        n_id = content.get("node_id") if isinstance(content, dict) else None
-                        if n_id in WORKFLOW_STATUSES[task_id]["active_nodes"]:
-                            WORKFLOW_STATUSES[task_id]["active_nodes"].remove(n_id)
-                    elif step_type == "workflow_completed":
-                        WORKFLOW_STATUSES[task_id]["status"] = "completed"
-                        WORKFLOW_STATUSES[task_id]["active_nodes"] = []
-                    elif step_type in ["error", "workflow_failed"]:
-                        WORKFLOW_STATUSES[task_id]["status"] = "failed"
-                    
-                    WORKFLOW_STATUSES[task_id]["logs"].append(payload)
-            except Exception as e:
-                print(f"Критична помилка в Kafka Listener: {e}")
-                await asyncio.sleep(1) # Захист від спаму помилками
-    finally:
-        consumer.close()
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    asyncio.create_task(listen_to_agent_steps())
-    yield
-
-app = FastAPI(title="NEXUS IDE Orchestrator Backend", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-# --- Workspace API ---
-def get_safe_path(p):
-    abs_w = os.path.abspath(WORKSPACE_DIR)
-    abs_r = os.path.abspath(os.path.join(abs_w, p))
-    if not abs_r.startswith(abs_w): raise HTTPException(status_code=403)
-    return abs_r
-
-@app.get("/api/v1/workspace/tree")
-async def get_tree():
-    def walk(p):
-        return {"name": os.path.basename(p), "type": "dir", "children": [walk(os.path.join(p, c)) for c in os.listdir(p)]} if os.path.isdir(p) else {"name": os.path.basename(p), "type": "file"}
-    return [walk(os.path.join(WORKSPACE_DIR, c)) for c in os.listdir(WORKSPACE_DIR)]
-
-@app.get("/api/v1/workspace/file")
-async def get_file(path: str):
-    with open(get_safe_path(path), "r") as f: return {"content": f.read()}
-
-@app.put("/api/v1/workspace/file")
-async def update_file(p: dict):
-    with open(get_safe_path(p['path']), "w") as f: f.write(p.get('content', ''))
-    return {"status": "ok"}
-
-# --- Copilot & Workflow ---
-@app.post("/api/v1/copilot/chat")
-async def copilot_chat(data: ChatRequest):
-    rid = str(uuid.uuid4())
-    COPILOT_EVENTS[rid] = asyncio.Event()
-    
-    payload = {
-        "task_id": rid, 
-        "message": data.message, 
-        "context_file": data.context_file, 
-        "context_content": data.context_content, 
-        "history": data.history
-    }
-    
-    kafka_producer.produce("copilot-requests", key=rid, value=json.dumps(payload).encode('utf-8'))
-    kafka_producer.flush()
-    
-    try:
-        # Збільшуємо таймаут до 3-х хвилин, бо моделі треба час на генерацію коду
-        await asyncio.wait_for(COPILOT_EVENTS[rid].wait(), timeout=180.0)
-        return {"text": COPILOT_RESPONSES.pop(rid, "Без відповіді")}
-    except Exception as e:
-        COPILOT_EVENTS.pop(rid, None)
-        raise HTTPException(status_code=504, detail="Таймаут очікування від AI")
-
-@app.get("/api/v1/workflow/status/{job_id}")
-async def get_status(job_id: str): return WORKFLOW_STATUSES.get(job_id, {"status": "pending"})
-
-# --- XAI Graph API (Graph as a Mirror) ---
-@app.get("/api/v1/workflow/graph/{job_id}")
-async def get_xai_graph(job_id: str):
-    """
-    Будує граф динамічно на основі логів Kafka (Graph as a Mirror).
-    НЕ використовує статичний YAML.
-    """
-    if job_id not in WORKFLOW_STATUSES:
-        raise HTTPException(status_code=404, detail="Workflow not found")
-    
-    job_data = WORKFLOW_STATUSES[job_id]
-    
-    nodes_map = {}
-    edges = []
-    
-    current_node_id = None
-    last_node_id = None
-
-    for log in job_data["logs"]:
-        step_type = log.get("step_type")
-        content = log.get("content")
-
-        if step_type == "node_started":
-            node_id = content.get("node_id") if isinstance(content, dict) else str(uuid.uuid4())
-            label = content.get("label", "Крок") if isinstance(content, dict) else "Крок"
-            
-            # Створюємо нову ноду
-            nodes_map[node_id] = {
-                "id": node_id,
-                "type": "ACTION_EXECUTOR",
-                "data": {"label": label},
-                "status": "processing",
-                "meta": {
-                    "models": ["llama-3.3-70b-versatile"],
-                    "reasoning": "",
-                    "summary": "",
-                    "logs": []
-                }
-            }
-            
-            # Зв'язуємо з попередньою нодою, якщо вона є
-            if last_node_id:
-                edges.append({
-                    "id": f"e-{last_node_id}-{node_id}",
-                    "source": last_node_id,
-                    "target": node_id,
-                    "animated": True
-                })
-                
-            current_node_id = node_id
-
-        elif step_type == "node_finished":
-            if current_node_id and current_node_id in nodes_map:
-                nodes_map[current_node_id]["status"] = "completed"
-                last_node_id = current_node_id
-            current_node_id = None
-            
-        elif current_node_id and current_node_id in nodes_map:
-            target_meta = nodes_map[current_node_id]["meta"]
-            if step_type == "thought":
-                target_meta["reasoning"] += f"{content}\n"
-            elif step_type in ["action", "observation"]:
-                log_entry = json.dumps(content, ensure_ascii=False) if isinstance(content, (dict, list)) else str(content)
-                target_meta["logs"].append(f"[{step_type.upper()}] {log_entry}")
-            elif step_type == "final_answer":
-                target_meta["summary"] = str(content)
-
-    return {
-        "nodes": list(nodes_map.values()),
-        "edges": edges
-    }
-
-# --- WIDGET API ---
-@app.get("/api/v1/widget/{job_id}", response_class=HTMLResponse)
-async def get_widget(job_id: str):
-    return f"""
-    <div id="nexus-widget" style="position:fixed;bottom:20px;right:20px;width:300px;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:15px;color:white;font-family:sans-serif;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
-        <div style="font-weight:bold;margin-bottom:10px;display:flex;align-items:center;"><span style="width:8px;height:8px;background:#3b82f6;border-radius:50%;margin-right:8px;"></span>NEXUS AGENT</div>
-        <div id="chat-box" style="height:200px;overflow-y:auto;font-size:12px;margin-bottom:10px;background:rgba(0,0,0,0.2);padding:5px;border-radius:5px;"></div>
-        <div style="display:flex;gap:5px;">
-            <input id="chat-input" style="flex:1;background:#1e293b;border:1px solid #334155;border-radius:5px;padding:5px;color:white;font-size:12px;" placeholder="Введіть запит...">
-            <button onclick="sendMsg()" style="background:#3b82f6;border:none;border-radius:5px;padding:5px 10px;color:white;cursor:pointer;">Send</button>
-        </div>
-        <script>
-            async function sendMsg() {{
-                const i = document.getElementById('chat-input');
-                const b = document.getElementById('chat-box');
-                const val = i.value; if(!val) return;
-                b.innerHTML += '<div style="margin-bottom:5px;color:#94a3b8;">You: ' + val + '</div>';
-                i.value = '';
-                try {{
-                    const res = await fetch('/api/v1/widget/{job_id}/chat', {{
-                        method: 'POST',
-                        headers: {{'Content-Type': 'application/json'}},
-                        body: JSON.stringify({{message: val}})
-                    }});
-                    const data = await res.json();
-                    b.innerHTML += '<div style="margin-bottom:5px;color:#3b82f6;">Agent: ' + data.detail + '</div>';
-                }} catch {{ b.innerHTML += '<div>Error</div>'; }}
-            }}
-        </script>
-    </div>
-    """
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-
-```
-
 **File: `backend/models.py`**
 ```python
 from pydantic import BaseModel
@@ -6019,6 +6075,380 @@ class ChatRequest(BaseModel):
     context_file: str = None
     context_content: str = None
     history: List[Dict[str, Any]] = []
+
+```
+
+**File: `backend/main.py`**
+```python
+import os
+import json
+import logging
+import sys
+import uuid
+import asyncio
+import yaml
+import secrets
+from typing import List, Dict
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, status, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from confluent_kafka import Producer, Consumer
+from groq import AsyncGroq
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Add the project root to sys.path
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from vector_db.tool_registry import ToolRegistry
+from tools.web_search import WebSearchTool
+from backend.logger import nexus_logger
+from backend.models import WorkflowExecute, ChatRequest
+
+# Import Engines for Synchronous Backend
+from engine.copilot import CopilotEngine
+from engine.tool_generator import ToolGenerator
+from engine.dag_orchestrator import DagOrchestrator
+from engine.react_loop import AgentEngine
+
+CONFIG_DIR = "./backend/configs"
+WORKSPACE_DIR = "./backend/workspace"
+STATIC_DIR = "./backend/static"
+
+WORKFLOW_STATUSES = {} # job_id -> {status, active_nodes, logs}
+COPILOT_EVENTS: Dict[str, asyncio.Event] = {}
+COPILOT_RESPONSES: Dict[str, str] = {}
+
+kafka_producer = Producer({'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")})
+
+os.makedirs(CONFIG_DIR, exist_ok=True)
+os.makedirs(WORKSPACE_DIR, exist_ok=True)
+os.makedirs(STATIC_DIR, exist_ok=True)
+
+# Initialize Tooling
+tool_registry = ToolRegistry(
+    host=os.getenv("QDRANT_HOST", "localhost"),
+    port=int(os.getenv("QDRANT_PORT", 6333))
+)
+
+api_key = os.getenv("GROQ_API_KEY")
+groq_client = AsyncGroq(api_key=api_key)
+
+# Initialize Engines directly in Backend for Synchronous Response
+tool_gen = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
+copilot = CopilotEngine(api_key=api_key, tool_generator=tool_gen)
+# Worker-like engine for async triggers from backend
+agent_engine = AgentEngine(api_key=api_key, kafka_producer=kafka_producer, memory=None, available_tools={})
+orchestrator = DagOrchestrator(agent_engine=agent_engine, tool_generator=tool_gen, tool_registry=tool_registry)
+
+async def guardrail_check(user_input: str) -> dict:
+    try:
+        response = await groq_client.chat.completions.create(
+            model="meta-llama/llama-prompt-guard-2-86m",
+            messages=[{"role": "user", "content": user_input}]
+        )
+        label = response.choices[0].message.content.strip().upper()
+        is_unsafe = "INJECTION" in label or "JAILBREAK" in label
+        return {"safe": not is_unsafe, "label": label}
+    except Exception as e:
+        print(f"Guardrail Bypass (Error: {e})")
+        return {"safe": True, "label": "BYPASS"}
+
+async def listen_to_agent_steps():
+    conf = {
+        'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+        'group.id': f'fastapi-bridge-{uuid.uuid4().hex[:4]}',
+        'auto.offset.reset': 'latest'
+    }
+    consumer = Consumer(conf)
+    # We only listen to agent-steps now, copilot-responses is synchronous
+    consumer.subscribe(['agent-steps'])
+    
+    try:
+        while True:
+            try:
+                msg = await asyncio.to_thread(consumer.poll, 0.5)
+                if msg is None: continue
+                if msg.error(): continue
+                
+                payload = json.loads(msg.value().decode('utf-8'))
+                task_id = payload.get("task_id")
+                if not task_id: continue
+
+                if task_id not in WORKFLOW_STATUSES:
+                    WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id}
+                
+                step_type = payload.get("step_type")
+                content = payload.get("content")
+
+                if step_type == "node_started":
+                    n_id = content.get("node_id") if isinstance(content, dict) else None
+                    if n_id and n_id not in WORKFLOW_STATUSES[task_id]["active_nodes"]:
+                        WORKFLOW_STATUSES[task_id]["active_nodes"].append(n_id)
+                elif step_type == "node_finished":
+                    n_id = content.get("node_id") if isinstance(content, dict) else None
+                    if n_id in WORKFLOW_STATUSES[task_id]["active_nodes"]:
+                        WORKFLOW_STATUSES[task_id]["active_nodes"].remove(n_id)
+                elif step_type == "workflow_completed":
+                    WORKFLOW_STATUSES[task_id]["status"] = "completed"
+                    WORKFLOW_STATUSES[task_id]["active_nodes"] = []
+                elif step_type in ["error", "workflow_failed"]:
+                    WORKFLOW_STATUSES[task_id]["status"] = "failed"
+                
+                WORKFLOW_STATUSES[task_id]["logs"].append(payload)
+            except Exception as e:
+                await asyncio.sleep(1)
+    finally:
+        consumer.close()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    asyncio.create_task(listen_to_agent_steps())
+    yield
+
+app = FastAPI(title="NEXUS IDE Orchestrator Backend", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# --- Workspace API ---
+def get_safe_path(p):
+    abs_w = os.path.abspath(WORKSPACE_DIR)
+    abs_r = os.path.abspath(os.path.join(abs_w, p))
+    if not abs_r.startswith(abs_w): raise HTTPException(status_code=403)
+    return abs_r
+
+@app.get("/api/v1/workspace/tree")
+async def get_tree():
+    def walk(p):
+        return {"name": os.path.basename(p), "type": "dir", "children": [walk(os.path.join(p, c)) for c in os.listdir(p)]} if os.path.isdir(p) else {"name": os.path.basename(p), "type": "file"}
+    return [walk(os.path.join(WORKSPACE_DIR, c)) for c in os.listdir(WORKSPACE_DIR)]
+
+@app.get("/api/v1/workspace/file")
+async def get_file(path: str):
+    with open(get_safe_path(path), "r") as f: return {"content": f.read()}
+
+@app.put("/api/v1/workspace/file")
+async def update_file(p: dict):
+    with open(get_safe_path(p['path']), "w") as f: f.write(p.get('content', ''))
+    return {"status": "ok"}
+
+# --- Synchronous Copilot Chat (Bug 2 Fix) ---
+@app.post("/api/v1/copilot/chat")
+async def copilot_chat(data: ChatRequest):
+    safety = await guardrail_check(data.message)
+    if not safety["safe"]:
+        raise HTTPException(status_code=400, detail=f"Safety Filter Blocked: {safety['label']}")
+
+    # Direct synchronous call to Copilot Engine
+    try:
+        response = await copilot.chat(
+            message=data.message,
+            active_file=data.context_file or "",
+            file_content=data.context_content or "",
+            history=data.history or []
+        )
+        
+        # If response triggers execution, we use Kafka to tell the worker to start
+        # OR we can just spawn it here if we want full backend-controlled execution
+        if response.startswith("ACTION_TRIGGER_EXECUTION:"):
+            task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
+            task_id = str(uuid.uuid4())
+            
+            # Forward the execution trigger to the worker via Kafka (agent-tasks)
+            payload = {"task_id": task_id, "task_description": task_desc}
+            kafka_producer.produce("agent-tasks", value=json.dumps(payload).encode('utf-8'))
+            kafka_producer.flush()
+            
+            return {
+                "text": f"🚀 План затверджено! Починаю Побудову.\nWidget: http://localhost:8000/api/v1/widget/{task_id}"
+            }
+
+        return {"text": response}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- Compatibility Endpoint (Bug 1 Fix) ---
+@app.post("/api/v1/orchestrator/run")
+async def orchestrator_run(data: dict):
+    """
+    Compatibility endpoint for frontend calls to /orchestrator/run.
+    Returns a mock/default YAML graph to satisfy UI components.
+    """
+    prompt = data.get("prompt", "")
+    mock_yaml = f"""
+name: initial_plan
+nodes:
+  - id: node_init
+    type: MAIN
+    status: completed
+    meta:
+      summary: "Аналіз запиту: {prompt}"
+edges: []
+"""
+    return {"yaml_graph": mock_yaml}
+
+@app.get("/api/v1/tools")
+async def get_tools():
+    results, _ = tool_registry.client.scroll(collection_name=tool_registry.collection_name, limit=100)
+    return [res.payload for res in results]
+
+@app.post("/api/v1/agents/{agent_id}/deploy")
+async def deploy_agent(agent_id: str):
+    api_key = f"nxs_live_{secrets.token_urlsafe(24)}"
+    return {
+        "api_key": api_key,
+        "api_endpoint": "/api/v1/copilot/chat",
+        "iframe_code": f'<iframe src="http://localhost:8000/api/v1/widget/{agent_id}" width="400" height="600"></iframe>',
+        "widget_script": f'<script src="http://localhost:8000/static/widget.js" data-agent="{agent_id}"></script>'
+    }
+
+# --- SSE Streaming ---
+@app.get("/api/v1/stream/{job_id}")
+async def stream_job_events(job_id: str, request: Request):
+    async def event_generator():
+        last_log_idx = 0
+        while True:
+            if await request.is_disconnected(): break
+            if job_id in WORKFLOW_STATUSES:
+                status_data = WORKFLOW_STATUSES[job_id]
+                current_logs = status_data.get("logs", [])
+                if len(current_logs) > last_log_idx:
+                    for i in range(last_log_idx, len(current_logs)):
+                        yield f"data: {json.dumps({'event': 'log', 'payload': current_logs[i]})}\n\n"
+                    last_log_idx = len(current_logs)
+                yield f"data: {json.dumps({'event': 'status_update', 'payload': status_data.get('status')})}\n\n"
+            await asyncio.sleep(1)
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+# --- WIDGET API ---
+@app.get("/api/v1/widget/{job_id}", response_class=HTMLResponse)
+async def get_widget(job_id: str):
+    return f"""
+    <div id="nexus-widget" style="position:fixed;bottom:20px;right:20px;width:300px;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:15px;color:white;font-family:sans-serif;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
+        <div style="font-weight:bold;margin-bottom:10px;display:flex;align-items:center;"><span style="width:8px;height:8px;background:#3b82f6;border-radius:50%;margin-right:8px;"></span>NEXUS AGENT</div>
+        <div id="chat-box" style="height:200px;overflow-y:auto;font-size:12px;margin-bottom:10px;background:rgba(0,0,0,0.2);padding:5px;border-radius:5px;"></div>
+        <script>
+            async function sendMsg() {{
+                const i = document.getElementById('chat-input');
+                const b = document.getElementById('chat-box');
+                const val = i.value; if(!val) return;
+                b.innerHTML += '<div>You: ' + val + '</div>';
+                i.value = '';
+                const res = await fetch('/api/v1/copilot/chat', {{
+                    method: 'POST',
+                    headers: {{'Content-Type': 'application/json'}},
+                    body: JSON.stringify({{message: val, history: []}})
+                }});
+                const data = await res.json();
+                b.innerHTML += '<div>Agent: ' + (data.text || data) + '</div>';
+            }}
+        </script>
+        <div style="display:flex;gap:5px;">
+            <input id="chat-input" style="flex:1;background:#1e293b;border:1px solid #334155;border-radius:5px;padding:5px;color:white;font-size:12px;" placeholder="Введіть запит...">
+            <button onclick="sendMsg()" style="background:#3b82f6;border:none;border-radius:5px;padding:5px 10px;color:white;cursor:pointer;">Send</button>
+        </div>
+    </div>
+    """
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+```
+
+**File: `backend/static/widget.js`**
+```javascript
+// Standalone JS (NO React, NO dependencies) that renders a chat widget
+(function() {
+    const agentId = document.currentScript.getAttribute('data-agent');
+    const apiKey = document.currentScript.getAttribute('data-key');
+    // Using absolute URL for demo, in production it would be the domain of the NEXUS platform
+    const apiEndpoint = 'http://localhost:8000/api/v1/copilot/chat';
+
+    // Create widget elements
+    const container = document.createElement('div');
+    container.id = 'nexus-widget-container';
+    container.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:9999;font-family:sans-serif;';
+    
+    const button = document.createElement('div');
+    button.innerHTML = '💬';
+    button.style.cssText = 'width:60px;height:60px;background:#3b82f6;border-radius:50%;display:flex;align-items:center;justify-content:center;color:white;font-size:30px;cursor:pointer;box-shadow:0 5px 15px rgba(0,0,0,0.3);transition: transform 0.2s;';
+    button.onmouseover = () => button.style.transform = 'scale(1.1)';
+    button.onmouseout = () => button.style.transform = 'scale(1)';
+    
+    const chatWindow = document.createElement('div');
+    chatWindow.style.cssText = 'display:none;width:350px;height:500px;background:#0f172a;border:1px solid #334155;border-radius:12px;flex-direction:column;overflow:hidden;box-shadow:0 10px 25px rgba(0,0,0,0.5);margin-bottom:15px;';
+    
+    chatWindow.innerHTML = `
+        <div style="background:#1e293b;padding:15px;font-weight:bold;color:white;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center;">
+            <span>NEXUS AGENT</span>
+            <span id="nexus-close" style="cursor:pointer;opacity:0.5;font-size:20px;">✕</span>
+        </div>
+        <div id="nexus-messages" style="flex:1;overflow-y:auto;padding:15px;color:#e2e8f0;font-size:14px;background:rgba(0,0,0,0.2);"></div>
+        <div style="padding:15px;background:#1e293b;display:flex;gap:10px;">
+            <input id="nexus-input" style="flex:1;background:#0f172a;border:1px solid #334155;border-radius:6px;padding:8px;color:white;outline:none;" placeholder="Type a message...">
+            <button id="nexus-send" style="background:#3b82f6;border:none;border-radius:6px;padding:0 15px;color:white;cursor:pointer;font-weight:bold;">Send</button>
+        </div>
+    `;
+    
+    container.appendChild(chatWindow);
+    container.appendChild(button);
+    document.body.appendChild(container);
+    
+    const messagesDiv = chatWindow.querySelector('#nexus-messages');
+    const input = chatWindow.querySelector('#nexus-input');
+    const sendBtn = chatWindow.querySelector('#nexus-send');
+    const closeBtn = chatWindow.querySelector('#nexus-close');
+    
+    button.onclick = () => {
+        chatWindow.style.display = chatWindow.style.display === 'none' ? 'flex' : 'none';
+        if (chatWindow.style.display === 'flex') input.focus();
+    };
+    
+    closeBtn.onclick = () => {
+        chatWindow.style.display = 'none';
+    };
+    
+    async function sendMessage() {
+        const text = input.value.trim();
+        if (!text) return;
+        
+        appendMessage('user', text);
+        input.value = '';
+        
+        try {
+            const res = await fetch(apiEndpoint, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ message: text, context_file: "", context_content: "", history: [] })
+            });
+            const data = await res.json();
+            appendMessage('model', data.text || 'Error: No response');
+        } catch (e) {
+            appendMessage('model', 'Error: Connection failed');
+        }
+    }
+    
+    function appendMessage(role, text) {
+        const msg = document.createElement('div');
+        msg.style.marginBottom = '12px';
+        msg.style.color = role === 'user' ? '#94a3b8' : '#3b82f6';
+        msg.innerHTML = `<strong style="font-size:12px;">${role === 'user' ? 'YOU' : 'NEXUS'}</strong> <div style="margin-top:4px;background:${role === 'user' ? 'rgba(255,255,255,0.05)' : 'rgba(59,130,246,0.1)'};padding:8px;border-radius:8px;">${text}</div>`;
+        messagesDiv.appendChild(msg);
+        messagesDiv.scrollTop = messagesDiv.scrollHeight;
+    }
+    
+    sendBtn.onclick = sendMessage;
+    input.onkeypress = (e) => { if(e.key === 'Enter') sendMessage(); };
+
+    // Initial message
+    appendMessage('model', 'Hello! I am your custom NEXUS agent. How can I help you today?');
+})();
 
 ```
 
@@ -6223,7 +6653,11 @@ apiClient.interceptors.response.use(
   (error) => {
     const store = useStore.getState();
     if (error.response) {
-      const msg = `API Error: [${error.response.status}] ${error.response.data?.detail || error.message}`;
+      let detail = error.response.data?.detail || error.message;
+      if (typeof detail === 'object') {
+        detail = JSON.stringify(detail);
+      }
+      const msg = `API Error: [${error.response.status}] ${detail}`;
       console.error(msg);
       store.addNotification(msg, 'error');
     } else {
@@ -6275,6 +6709,10 @@ export const CopilotAPI = {
       history
     });
     return response.data;
+  },
+  getTools: async () => {
+    const response = await apiClient.get('/tools');
+    return response.data;
   }
 };
 
@@ -6300,26 +6738,27 @@ import useStore from '../../store/useStore';
 import UniversalAgentNode from './nodes/UniversalAgentNode';
 
 const nodeTypes = {
-  universal: UniversalAgentNode
+  customNode: UniversalAgentNode,
 };
 
 const FlowCanvasInner = () => {
   const reactFlowWrapper = useRef(null);
 
-  // ВИПРАВЛЕНО: Тепер беремо дані з об'єкта traceGraph
-  const nodes = useStore((state) => state.traceGraph?.nodes) || [];
-  const edges = useStore((state) => state.traceGraph?.edges) || [];
-
+  const nodes = useStore((state) => state.nodes) || [];
+  const edges = useStore((state) => state.edges) || [];
   const onNodesChange = useStore((state) => state.onNodesChange);
   const onEdgesChange = useStore((state) => state.onEdgesChange);
 
+  const setSelectedNode = useStore((state) => state.setSelectedNode);
+  const setSelectedEdge = useStore((state) => state.setSelectedEdge);
+
   const onNodeClick = useCallback((event, node) => {
-    useStore.getState().setSelectedNode(node.id);
-  }, []);
+    if (typeof setSelectedNode === 'function') setSelectedNode(node.id);
+  }, [setSelectedNode]);
 
   const onEdgeClick = useCallback((event, edge) => {
-    useStore.getState().setSelectedEdge(edge.id);
-  }, []);
+    if (typeof setSelectedEdge === 'function') setSelectedEdge(edge.id);
+  }, [setSelectedEdge]);
 
   const onPaneClick = useCallback(() => {
     useStore.setState({ selectedNodeData: null, selectedEdgeData: null });
@@ -6480,86 +6919,50 @@ export default memo(SummaryNode);
 
 **File: `src/components/flow/nodes/UniversalAgentNode.jsx`**
 ```text
-import React, { memo } from 'react';
+import React from 'react';
 import { Handle, Position } from 'reactflow';
-import { Activity, CheckCircle2, AlertCircle, Loader2, Server, Shield, BrainCircuit, Combine } from 'lucide-react';
-import { clsx } from 'clsx';
 
-// Налаштування стилів для різних ролей
-const roleConfig = {
-  ORCHESTRATOR: { color: 'text-blue-400', border: 'border-blue-500/50', bg: 'bg-blue-500/10', icon: BrainCircuit },
-  EXECUTOR: { color: 'text-emerald-400', border: 'border-emerald-500/50', bg: 'bg-emerald-500/10', icon: Server },
-  VALIDATOR: { color: 'text-red-400', border: 'border-red-500/50', bg: 'bg-red-500/10', icon: Shield },
-  SYNTHESIZER: { color: 'text-purple-400', border: 'border-purple-500/50', bg: 'bg-purple-500/10', icon: Combine },
-  DEFAULT: { color: 'text-gray-400', border: 'border-gray-500/50', bg: 'bg-gray-500/10', icon: Activity }
-};
+const UniversalAgentNode = ({ data }) => {
+  const { label, meta } = data;
+  const role = meta?.role || 'AGENT';
 
-// Налаштування статусів
-const statusConfig = {
-  completed: { icon: CheckCircle2, color: 'text-emerald-400' },
-  failed: { icon: AlertCircle, color: 'text-red-400' },
-  processing: { icon: Loader2, color: 'text-amber-400', spin: true },
-  idle: { icon: Activity, color: 'text-gray-600' }
-};
+  // Алгебраїчне визначення станів та стилів
+  const roleStyles = {
+    ORCHESTRATOR: 'border-blue-500 bg-blue-900/20 text-blue-300',
+    EXECUTOR: 'border-emerald-500 bg-emerald-900/20 text-emerald-300',
+    VALIDATOR: 'border-red-500 bg-red-900/20 text-red-300',
+    SYNTHESIZER: 'border-purple-500 bg-purple-900/20 text-purple-300',
+    DEFAULT: 'border-gray-500 bg-gray-900/20 text-gray-300'
+  };
 
-const UniversalAgentNode = ({ data, selected }) => {
-  const role = data?.meta?.role || 'DEFAULT';
-  const status = data?.status || 'idle';
-
-  const { color: roleColor, border: roleBorder, bg: roleBg, icon: RoleIcon } = roleConfig[role] || roleConfig.DEFAULT;
-  const StatusIcon = statusConfig[status]?.icon || statusConfig.idle.icon;
-  const statusIconColor = statusConfig[status]?.color || statusConfig.idle.color;
-  const isSpinning = statusConfig[status]?.spin || false;
+  const currentStyle = roleStyles[role] || roleStyles.DEFAULT;
 
   return (
-    <div className={clsx(
-      "rounded-xl p-4 transition-all duration-300 w-[260px] backdrop-blur-md bg-[#0f0f14]/90",
-      "border", selected ? `border-white shadow-[0_0_20px_rgba(255,255,255,0.15)]` : roleBorder
-    )}>
-      {/* Точка входу зверху */}
-      <Handle type="target" position={Position.Top} className="w-2 h-2 !bg-gray-500 border-none" />
+    <div className={`px-4 py-3 rounded-lg border-2 backdrop-blur-md min-w-[220px] shadow-lg ${currentStyle}`}>
+      <Handle type="target" position={Position.Top} className="w-2 h-2 !bg-gray-400 border-none" />
 
-      {/* Заголовок */}
-      <div className="flex justify-between items-start mb-3">
-        <div className="flex items-center space-x-2">
-          <div className={clsx("p-1.5 rounded-lg", roleBg)}>
-            <RoleIcon className={clsx("w-4 h-4", roleColor)} />
-          </div>
-          <div>
-            <div className={clsx("text-[10px] font-bold uppercase tracking-widest", roleColor)}>
-              {role}
-            </div>
-            <div className="text-gray-200 text-xs font-semibold truncate max-w-[140px]">
-              {data.label}
-            </div>
-          </div>
+      <div className="flex flex-col">
+        <span className="text-[10px] font-bold tracking-wider opacity-70">{role}</span>
+        <span className="text-sm font-semibold mt-1 text-white">{label}</span>
+      </div>
+
+      <div className="mt-3 pt-2 border-t border-current/20 flex flex-col gap-1 text-xs opacity-90">
+        <div className="flex justify-between">
+          <span>Model:</span>
+          <span className="font-mono">{meta?.model || 'N/A'}</span>
         </div>
-
-        {/* Індикатор статусу */}
-        <div title={`Status: ${status}`}>
-          <StatusIcon className={clsx("w-4 h-4", statusIconColor, isSpinning && "animate-spin")} />
+        <div className="flex justify-between">
+          <span>Tokens:</span>
+          <span className="font-mono">{meta?.tokens_used || 0}</span>
         </div>
       </div>
 
-      {/* Тіло з мета-даними */}
-      <div className="bg-black/40 rounded border border-white/5 p-2 space-y-1.5 text-[11px] font-mono">
-        <div className="flex justify-between">
-          <span className="text-gray-500">Model:</span>
-          <span className="text-gray-300 truncate max-w-[120px]">{data?.meta?.model || 'N/A'}</span>
-        </div>
-        <div className="flex justify-between">
-          <span className="text-gray-500">Tokens:</span>
-          <span className="text-gray-300">{data?.meta?.tokens_used || 0}</span>
-        </div>
-      </div>
-
-      {/* Точка виходу знизу */}
-      <Handle type="source" position={Position.Bottom} className="w-2 h-2 !bg-gray-500 border-none" />
+      <Handle type="source" position={Position.Bottom} className="w-2 h-2 !bg-gray-400 border-none" />
     </div>
   );
 };
 
-export default memo(UniversalAgentNode);
+export default UniversalAgentNode;
 ```
 
 **File: `src/components/layout/Sidebar.jsx`**
@@ -6734,15 +7137,26 @@ import { clsx } from 'clsx'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
+// Змушуємо всі посилання в Markdown відкриватись у новій вкладці безпечно
+DOMPurify.addHook('afterSanitizeAttributes', function (node) {
+  if (node.tagName === 'A') {
+    node.setAttribute('target', '_blank');
+    node.setAttribute('rel', 'noopener noreferrer');
+  }
+});
+
 const CopilotPanel = () => {
   const { messages, sendMessage, isThinking, syncYamlToGraph } = useStore()
   const [input, setInput] = useState('')
   const [copiedId, setCopiedId] = useState(null)
-  const historyRef = useRef(null)
 
+  // Використовуємо якір замість scrollTop
+  const messagesEndRef = useRef(null)
+
+  // Плавний скрол до якоря при зміні повідомлень
   useEffect(() => {
-    if (historyRef.current) {
-      historyRef.current.scrollTop = historyRef.current.scrollHeight
+    if (messagesEndRef.current) {
+      messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' })
     }
   }, [messages, isThinking])
 
@@ -6773,9 +7187,10 @@ const CopilotPanel = () => {
   }
 
   return (
-    <div className="w-[340px] flex flex-col border-l z-20 shadow-[-10px_0_30px_rgba(0,0,0,0.5)] glass-panel border-white/[0.05]">
+    // ДОДАНО h-full ТУТ, щоб скрол працював всередині панелі
+    <div className="h-full w-full flex flex-col z-20 shadow-[-10px_0_30px_rgba(0,0,0,0.5)] glass-panel">
       {/* Agent Header */}
-      <div className="p-6 border-b border-white/[0.05] flex items-center space-x-4 bg-black/20">
+      <div className="p-6 border-b border-white/[0.05] flex items-center space-x-4 bg-black/20 shrink-0">
         <div className="relative">
           <svg width="36" height="36" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className="filter drop-shadow-[0_0_12px_#3b82f6]">
             <path d="M12 2L20.6603 7V17L12 22L3.33975 17V7L12 2Z" fill="#3b82f6" fillOpacity="0.1" stroke="#3b82f6" strokeWidth="1.5"/>
@@ -6790,15 +7205,15 @@ const CopilotPanel = () => {
       </div>
 
       {/* Chat History */}
-      <div ref={historyRef} className="flex-1 overflow-y-auto p-4 space-y-6 scrollbar-thin scrollbar-thumb-white/10">
-        {messages.map((msg, idx) => {
+      <div className="flex-1 overflow-y-auto p-4 space-y-6">
+        {messages?.map((msg, idx) => {
           const hasYaml = msg.role === 'model' && msg.text.includes('```yaml')
           return (
             <div key={idx} className={clsx("flex flex-col group", msg.role === 'user' ? "items-end" : "items-start")}>
               <div className={clsx("flex items-center space-x-2 text-[10px] text-gray-500 mb-1", msg.role === 'user' ? "flex-row-reverse space-x-reverse pr-1" : "pl-1")}>
                 <span>{msg.role === 'user' ? 'YOU' : 'COPILOT'}</span>
                 {msg.role === 'model' && (
-                  <button 
+                  <button
                     onClick={() => copyToClipboard(msg.text, idx)}
                     className="opacity-0 group-hover:opacity-100 transition-opacity p-1 hover:text-[#3b82f6]"
                   >
@@ -6810,14 +7225,15 @@ const CopilotPanel = () => {
                 "max-w-[95%] rounded-xl p-3.5 text-[13px] shadow-lg backdrop-blur-md border markdown-body",
                 msg.role === 'user' ? "bg-white/[0.05] border-white/10 text-white rounded-tr-sm" : "bg-[#3b82f6]/10 border-[#3b82f6]/20 text-blue-50 rounded-tl-sm"
               )}>
-                <div 
-                  dangerouslySetInnerHTML={{ 
-                    __html: DOMPurify.sanitize(marked.parse(msg.text)) 
-                  }} 
+                <div
+                  dangerouslySetInnerHTML={{
+                    // Дозволяємо атрибут target
+                    __html: DOMPurify.sanitize(marked.parse(msg.text), { ADD_ATTR: ['target'] })
+                  }}
                 />
-                
+
                 {hasYaml && (
-                  <button 
+                  <button
                     onClick={() => extractAndApplyYaml(msg.text)}
                     className="mt-4 w-full flex items-center justify-center space-x-2 bg-[#3b82f6]/20 hover:bg-[#3b82f6]/40 border border-[#3b82f6]/30 py-2 px-3 rounded-lg text-[11px] font-bold text-[#3b82f6] transition-all group/btn"
                   >
@@ -6838,10 +7254,12 @@ const CopilotPanel = () => {
             </div>
           </div>
         )}
+        {/* Невидимий якір для скролу */}
+        <div ref={messagesEndRef} className="h-4 w-full shrink-0"></div>
       </div>
 
       {/* Chat Input */}
-      <div className="p-4 bg-black/20 border-t border-white/[0.05]">
+      <div className="p-4 bg-black/20 border-t border-white/[0.05] shrink-0">
         <div className="bg-[#0A0A0E] rounded-xl p-1 flex items-end border border-white/10 focus-within:border-[#3b82f6]/50 focus-within:shadow-[0_0_15px_rgba(59,130,246,0.15)] transition-all">
           <textarea
             rows={2}
@@ -6851,7 +7269,7 @@ const CopilotPanel = () => {
             placeholder="Запитайте щось або попросіть згенерувати агентний граф..."
             className="bg-transparent border-none outline-none text-white text-[13px] flex-1 placeholder-gray-600 p-3 resize-none font-sans"
           ></textarea>
-          <button 
+          <button
             onClick={handleSend}
             disabled={isThinking || !input.trim()}
             className="m-1.5 w-8 h-8 rounded-lg bg-white/[0.05] flex shrink-0 items-center justify-center hover:bg-[#3b82f6] hover:text-white transition-all disabled:opacity-50 text-gray-400"
@@ -6860,7 +7278,7 @@ const CopilotPanel = () => {
           </button>
         </div>
       </div>
-      
+
       <style>{`
         .markdown-body h1, .markdown-body h2, .markdown-body h3 { font-weight: bold; margin-bottom: 0.5rem; color: #fff; }
         .markdown-body p { margin-bottom: 0.75rem; line-height: 1.6; }
@@ -6868,12 +7286,160 @@ const CopilotPanel = () => {
         .markdown-body code { font-family: monospace; color: #60a5fa; }
         .markdown-body ul, .markdown-body ol { margin-left: 1.25rem; margin-bottom: 0.75rem; list-style-type: disc; }
         .markdown-body strong { color: #fff; font-weight: 800; }
+        /* Стилі для посилань */
+        .markdown-body a { color: #60a5fa; text-decoration: underline; cursor: pointer; pointer-events: auto; transition: color 0.2s; }
+        .markdown-body a:hover { color: #93c5fd; text-decoration: underline; }
       `}</style>
     </div>
   )
 }
 
 export default CopilotPanel
+```
+
+**File: `src/components/layout/ConfigPanel.jsx`**
+```text
+import React, { useEffect, useState } from 'react';
+import useStore from '../../store/useStore';
+import { CopilotAPI } from '../../api/services';
+import { Settings, Shield, Tool, MessageSquare } from 'lucide-react';
+
+const ConfigPanel = () => {
+  const { addNotification } = useStore();
+  const [tools, setTools] = useState([]);
+  const [config, setConfig] = useState({
+    systemPrompt: "You are a helpful AI assistant.",
+    enabledTools: [],
+    guardrails: {
+      blockInjections: true,
+      requireApproval: false
+    }
+  });
+
+  useEffect(() => {
+    const fetchTools = async () => {
+      try {
+        const data = await CopilotAPI.getTools();
+        setTools(data);
+        setConfig(prev => ({ ...prev, enabledTools: data.map(t => t.name) }));
+      } catch (e) {
+        console.error("Failed to fetch tools", e);
+      }
+    };
+    fetchTools();
+  }, []);
+
+  const handleToggleTool = (name) => {
+    setConfig(prev => ({
+      ...prev,
+      enabledTools: prev.enabledTools.includes(name)
+        ? prev.enabledTools.filter(t => t !== name)
+        : [...prev.enabledTools, name]
+    }));
+  };
+
+  const handleSave = () => {
+    addNotification("Configuration saved locally (Demo mode)", "success");
+    console.log("Saving config:", config);
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-[#0A0A0E] text-white p-6 overflow-y-auto border-l border-white/10">
+      <div className="flex items-center gap-2 mb-8">
+        <Settings className="w-5 h-5 text-blue-400" />
+        <h2 className="text-xl font-bold">Agent Configuration</h2>
+      </div>
+
+      {/* System Prompt */}
+      <div className="mb-8">
+        <div className="flex items-center gap-2 mb-3 text-sm font-semibold text-gray-400">
+          <MessageSquare className="w-4 h-4" />
+          SYSTEM PROMPT
+        </div>
+        <textarea
+          value={config.systemPrompt}
+          onChange={(e) => setConfig({ ...config, systemPrompt: e.target.value })}
+          className="w-full h-32 bg-white/[0.02] border border-white/10 rounded-lg p-3 text-sm focus:outline-none focus:border-blue-500/50 transition-colors resize-none"
+          placeholder="Define the agent's behavior..."
+        />
+      </div>
+
+      {/* Tools */}
+      <div className="mb-8">
+        <div className="flex items-center gap-2 mb-3 text-sm font-semibold text-gray-400">
+          <Tool className="w-4 h-4" />
+          AVAILABLE TOOLS
+        </div>
+        <div className="space-y-2">
+          {tools.map(tool => (
+            <div 
+              key={tool.name}
+              onClick={() => handleToggleTool(tool.name)}
+              className={`flex items-center justify-between p-3 rounded-lg border transition-all cursor-pointer ${
+                config.enabledTools.includes(tool.name) 
+                  ? 'bg-blue-500/10 border-blue-500/30' 
+                  : 'bg-white/[0.02] border-white/5 opacity-50'
+              }`}
+            >
+              <div>
+                <div className="text-sm font-medium">{tool.name}</div>
+                <div className="text-xs text-gray-500 line-clamp-1">{tool.description}</div>
+              </div>
+              <div className={`w-2 h-2 rounded-full ${config.enabledTools.includes(tool.name) ? 'bg-blue-400' : 'bg-gray-600'}`} />
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Guardrails */}
+      <div className="mb-8">
+        <div className="flex items-center gap-2 mb-3 text-sm font-semibold text-gray-400">
+          <Shield className="w-4 h-4" />
+          SAFETY GUARDRAILS
+        </div>
+        <div className="space-y-4">
+          <label className="flex items-center justify-between cursor-pointer group">
+            <span className="text-sm text-gray-300 group-hover:text-white transition-colors">
+              Block Prompt Injections
+            </span>
+            <input 
+              type="checkbox"
+              checked={config.guardrails.blockInjections}
+              onChange={() => setConfig({
+                ...config,
+                guardrails: { ...config.guardrails, blockInjections: !config.guardrails.blockInjections }
+              })}
+              className="w-4 h-4 rounded border-white/10 bg-white/5 text-blue-500 focus:ring-offset-0 focus:ring-0"
+            />
+          </label>
+          <label className="flex items-center justify-between cursor-pointer group">
+            <span className="text-sm text-gray-300 group-hover:text-white transition-colors">
+              Human-in-the-loop Approval
+            </span>
+            <input 
+              type="checkbox"
+              checked={config.guardrails.requireApproval}
+              onChange={() => setConfig({
+                ...config,
+                guardrails: { ...config.guardrails, requireApproval: !config.guardrails.requireApproval }
+              })}
+              className="w-4 h-4 rounded border-white/10 bg-white/5 text-blue-500 focus:ring-offset-0 focus:ring-0"
+            />
+          </label>
+        </div>
+      </div>
+
+      <button
+        onClick={handleSave}
+        className="mt-auto w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 rounded-lg transition-all shadow-lg shadow-blue-900/20 active:scale-[0.98]"
+      >
+        Deploy Update
+      </button>
+    </div>
+  );
+};
+
+export default ConfigPanel;
 
 ```
 
@@ -6887,7 +7453,7 @@ const ProjectDashboard = () => {
   const { projects, createProject, selectProject } = useStore();
 
   const handleCreateProject = () => {
-    const name = prompt('Enter project name:', `XAI Project #${projects.length + 1}`);
+    const name = prompt('Enter project name:', `XAI Project #${(projects || []).length + 1}`);
     if (name) {
       createProject(name);
     }
@@ -6965,27 +7531,34 @@ export default ProjectDashboard;
 **File: `src/store/useStore.js`**
 ```javascript
 import { create } from 'zustand'
-import { applyNodeChanges, applyEdgeChanges, addEdge } from 'reactflow'
+import { applyNodeChanges, applyEdgeChanges } from 'reactflow'
 import yaml from 'js-yaml'
-import { WorkspaceAPI, CopilotAPI, WorkflowAPI } from '../api/services'
 
 const useStore = create((set, get) => ({
-  // UI State
-     projects: [],
+  // --- СПОВІЩЕННЯ ---
+  notifications: [],
+  addNotification: (message, type = 'error') => {
+    const id = Date.now();
+    set((state) => ({ notifications: [...(state.notifications || []), { id, message, type }] }));
+    setTimeout(() => {
+      set((state) => ({ notifications: state.notifications.filter(n => n.id !== id) }));
+    }, 4000);
+  },
+
+  // --- ПРОЄКТИ / ДАШБОРД ---
+  projects: [],
   activeProjectId: null,
 
   createProject: (name) => {
+    const currentProjects = get().projects || [];
     const newProject = {
       id: `proj-${Date.now()}`,
-      name: name || `XAI Project #${(get().projects || []).length + 1}`,
+      name: name || `XAI Project #${currentProjects.length + 1}`,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
 
-    set((state) => ({
-      projects: [...(state.projects || []), newProject]
-    }));
-
+    set((state) => ({ projects: [...(state.projects || []), newProject] }));
     get().selectProject(newProject.id);
   },
 
@@ -6996,6 +7569,7 @@ const useStore = create((set, get) => ({
       nodes: [],
       edges: [],
       selectedNodeData: null,
+      selectedEdgeData: null,
       messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті.' }],
       isThinking: false,
       pollIntervalId: null,
@@ -7003,279 +7577,171 @@ const useStore = create((set, get) => ({
     });
   },
 
-  closeProject: () => {
-    set({ activeProjectId: null });
-  },
-  activeTab: 'graph',
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  closeProject: () => set({ activeProjectId: null }),
 
-  // Notifications
-  notifications: [],
-  addNotification: (message, type = 'error') => {
-    const id = Date.now();
-    set((state) => ({ notifications: [...state.notifications, { id, message, type }] }));
-    setTimeout(() => {
-      set((state) => ({ notifications: state.notifications.filter(n => n.id !== id) }));
-    }, 4000);
-  },
+  // --- АНАЛІЗИ (Сесії всередині проєкту) ---
+  analyses: [],
+  activeAnalysisId: null,
 
-  // File System State (REST Backed)
-  tree: [],
-  activeFilePath: null,
-  fileContent: '',
-  
-  fetchWorkspace: async () => {
-    try {
-      const tree = await WorkspaceAPI.getTree();
-      set({ tree: tree || [] });
-    } catch (e) {
-      console.error("Failed to fetch workspace", e);
-      set({ tree: [] }); 
-    }
+  createNewAnalysis: () => {
+    if (get().pollIntervalId) clearTimeout(get().pollIntervalId);
+    const safeAnalyses = get().analyses || [];
+    const newId = `analysis-${Date.now().toString(36)}`;
+
+    set({
+      analyses: [...safeAnalyses, { id: newId, name: `Аналіз #${safeAnalyses.length + 1}` }],
+      activeAnalysisId: newId,
+      executionStatus: 'idle',
+      nodes: [],
+      edges: [],
+      selectedNodeData: null,
+      selectedEdgeData: null,
+      messages: [{ role: 'model', text: 'Нову сесію створено. Очікую ваш запит.' }],
+      isThinking: false,
+      pollIntervalId: null
+    });
   },
 
-  setActiveFile: async (path) => {
-    set({ activeFilePath: path });
-    try {
-      const data = await WorkspaceAPI.getFile(path);
-      set({ fileContent: data.content });
-      if (path.endsWith('.yaml') || path.endsWith('.yml')) {
-        get().syncYamlToGraph(data.content);
-        set({ activeTab: 'graph' });
-      } else {
-        set({ activeTab: 'code' });
-      }
-    } catch (e) {
-      console.error("Failed to fetch file", e);
-    }
-  },
-
-  setFileContentLocally: (content) => {
-    set({ fileContent: content });
-  },
-
-  updateActiveFile: async (content) => {
-    const { activeFilePath } = get();
-    if (!activeFilePath) return;
-    try {
-      await WorkspaceAPI.updateFile(activeFilePath, content);
-      console.log(`Saved ${activeFilePath}`);
-    } catch (e) {
-      console.error("Failed to update file", e);
-    }
-  },
-
-  createFile: async (path, isFolder) => {
-    try {
-      await WorkspaceAPI.createFile(path, isFolder);
-      await get().fetchWorkspace();
-    } catch (e) {
-      console.error("Failed to create", e);
-    }
-  },
-
-  deleteFile: async (path) => {
-    try {
-      await WorkspaceAPI.deleteFile(path);
-      if (get().activeFilePath === path || get().activeFilePath?.startsWith(path + '/')) {
-         set({ activeFilePath: null, fileContent: '' });
-      }
-      await get().fetchWorkspace();
-    } catch (e) {
-      console.error("Failed to delete", e);
-    }
-  },
-
-  // Graph State
+  // --- СТАН ГРАФА ---
   nodes: [],
   edges: [],
-  onNodesChange: (changes) => {
-    set({
-      nodes: applyNodeChanges(changes, get().nodes),
-    })
-    get().triggerAutoSync()
-  },
-  onEdgesChange: (changes) => {
-    set({
-      edges: applyEdgeChanges(changes, get().edges),
-    })
-    get().triggerAutoSync()
-  },
-  onConnect: (connection) => {
-    set({
-      edges: addEdge({ ...connection, animated: true, style: { stroke: connection.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 } }, get().edges),
-    })
-    get().triggerAutoSync()
-  },
-  addNode: (node) => {
-    set({ nodes: [...get().nodes, node] })
-    get().triggerAutoSync()
-  },
-  
-  triggerAutoSync: () => {
-     const { activeFilePath, syncGraphToYaml } = get()
-     if (activeFilePath && (activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml'))) {
-       const yamlOutput = syncGraphToYaml()
-       get().setFileContentLocally(yamlOutput)
-       get().updateActiveFile(yamlOutput)
-     }
-  },
-
-  setNodes: (nodes) => set({ nodes }),
-  setEdges: (edges) => set({ edges }),
-
-  // Workflow Execution State
-  currentJobId: null,
-  isWorkflowRunning: false,
+  selectedNodeData: null,
+  selectedEdgeData: null,
+  executionStatus: 'idle',
+  isThinking: false,
   pollIntervalId: null,
 
-  executeWorkflow: async () => {
-    const { activeFilePath } = get();
-    if (!activeFilePath || !(activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml'))) {
-      get().addNotification("Please select a YAML workflow file first.", 'warning');
-      return;
-    }
-    
-    try {
-      const response = await WorkflowAPI.execute(activeFilePath);
-      set({ currentJobId: response.job_id, isWorkflowRunning: true });
+  onNodesChange: (changes) => set({ nodes: applyNodeChanges(changes, get().nodes) }),
+  onEdgesChange: (changes) => set({ edges: applyEdgeChanges(changes, get().edges) }),
 
-      if (get().pollIntervalId) {
-        clearInterval(get().pollIntervalId);
-      }
-
-      const intervalId = setInterval(async () => {
-        try {
-          const statusData = await WorkflowAPI.getStatus(response.job_id);
-          
-          if (statusData.active_nodes) {
-             set((state) => ({
-                 nodes: state.nodes.map(n => ({
-                    ...n,
-                    data: {
-                       ...n.data,
-                       status: statusData.active_nodes.includes(n.id) ? 'running' : 'idle'
-                    }
-                 }))
-             }))
-          }
-
-          if (statusData.status === 'completed' || statusData.status === 'failed') {
-             clearInterval(get().pollIntervalId);
-             set({ isWorkflowRunning: false, pollIntervalId: null });
-             if (statusData.status === 'failed') {
-                get().addNotification("Workflow execution failed.", "error");
-             } else {
-                get().addNotification("Workflow completed successfully.", "success");
-             }
-             
-             set((state) => ({
-                 nodes: state.nodes.map(n => ({ ...n, data: { ...n.data, status: 'idle' } }))
-             }))
-          }
-        } catch (pollErr) {
-           clearInterval(get().pollIntervalId);
-           set({ isWorkflowRunning: false, pollIntervalId: null });
-        }
-      }, 1500);
-
-      set({ pollIntervalId: intervalId });
-    } catch (e) {
-      console.error("Failed to execute workflow", e);
-    }
+  setSelectedNode: (nodeId) => {
+    const node = get().nodes.find(n => n.id === nodeId);
+    if (node) set({ selectedNodeData: { ...node.data.meta, id: node.id }, selectedEdgeData: null });
   },
 
-  // Chat State
-  messages: [
-    { role: 'model', text: 'Систему ініціалізовано (REST). Граф готовий до роботи.' }
-  ],
-  isThinking: false,
+  setSelectedEdge: (edgeId) => {
+    const edge = get().edges.find(e => e.id === edgeId);
+    if (edge) set({ selectedEdgeData: { ...edge.data, id: edge.id }, selectedNodeData: null });
+  },
+
+  // --- ЧАТ ---
+  messages: [{ role: 'model', text: 'Систему ініціалізовано. Опишіть задачу.' }],
 
   sendMessage: async (text) => {
+    if (!get().activeAnalysisId) get().createNewAnalysis();
+
     // Зберігаємо історію до додавання нового повідомлення
-    const currentMessages = get().messages;
+    const currentMessages = get().messages || [];
     const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
 
-    set((state) => ({ 
-      messages: [...state.messages, { role: 'user', text }],
-      isThinking: true 
-    }))
+    set((state) => ({
+      messages: [...(state.messages || []), { role: 'user', text }],
+      executionStatus: 'processing',
+      isThinking: true,
+      nodes: [],
+      edges: []
+    }));
 
     try {
-      const { activeFilePath, fileContent } = get();
-      // Передаємо history 4-м аргументом!
-      const response = await CopilotAPI.chat(text, activeFilePath || "", fileContent, history);
+      // Використовуємо CopilotAPI для чату (синхронно тепер)
+      const { CopilotAPI } = await import('../api/services');
+      const response = await CopilotAPI.chat(text, "", "", history);
+      
+      const responseText = response.text || response;
+      
       set((state) => ({
-        messages: [...state.messages, { role: 'model', text: response.text || response }],
+        messages: [...(state.messages || []), { role: 'model', text: responseText }],
         isThinking: false
-      }))
-    } catch (e) {
-      set((state) => ({
-        messages: [...state.messages, { role: 'model', text: 'Помилка з\'єднання з сервером Copilot.' }],
-        isThinking: false
-      }))
-    }
-  },
+      }));
 
-  // Sync Logic
-  syncYamlToGraph: (yamlString) => {
-    try {
-      const data = yaml.load(yamlString)
-      if (!data || typeof data !== 'object') return
-
-      const newNodes = (data.nodes || []).map((node, index) => ({
-        id: node.id,
-        type: node.type || 'MAIN',
-        position: node.position || { x: index * 300 + 100, y: 150 },
-        data: { 
-          label: node.id,
-          model: node.model_config?.model || 'gemini-2.5-flash',
-          instruction: node.instruction || ''
-        },
-        tools: node.tools || []
-      }))
-
-      const newEdges = (data.edges || []).map((edge, index) => ({
-        id: `e-\${edge.source}-\${edge.target}-\${index}`,
-        source: edge.source,
-        target: edge.target,
-        animated: true,
-        style: { stroke: edge.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 },
-      }))
-
-      set({ nodes: newNodes, edges: newEdges })
-    } catch (e) {
-      console.warn('YAML Parse Error (Graph sync paused until fixed):', e.message)
-    }
-  },
-
-  syncGraphToYaml: () => {
-    const { nodes, edges } = get()
-    const cleanNodes = nodes.map(n => ({
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      instruction: n.data.instruction,
-      tools: n.tools || [],
-      model_config: {
-        model: n.data.model
+      // Якщо AI тригернув виконання, він зазвичай повертає текст із посиланням на віджет або таск ID
+      const match = responseText.match(/widget\/([a-f0-9-]+)/);
+      if (match && match[1]) {
+         const jobId = match[1];
+         // Тут можна було б запустити SSE, але ми також маємо /orchestrator/run для сумісності
+         // Запустимо "фіктивний" запуск оркестратора для сумісності з UI-компонентами
+         get().startSSEStream(jobId);
       }
-    }))
-    const cleanEdges = edges.map(e => ({
-      source: e.source,
-      target: e.target
-    }))
-    
-    const output = {
-      name: 'agent_pipeline',
-      nodes: cleanNodes,
-      edges: cleanEdges
+
+    } catch (error) {
+      console.error("Помилка API:", error);
+      set({ isThinking: false });
+      get().addNotification("Помилка зв'язку з Копілотом", "error");
     }
+  },
+
+  // --- SSE STREAMING (Відновлено) ---
+  eventSource: null,
+  startSSEStream: (jobId) => {
+    get().stopSSEStream();
+    const baseUrl = window.location.hostname === 'localhost' ? 'http://localhost:8000' : '';
+    const es = new EventSource(`${baseUrl}/api/v1/stream/${jobId}`);
     
-    return yaml.dump(output)
+    es.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (data.event === 'graph_update') {
+        const { nodes, edges } = data.payload;
+        set({ 
+          nodes: nodes.map((n, idx) => ({
+            id: n.id,
+            type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
+            position: { x: 250, y: idx * 180 + 50 },
+            data: { label: n.label, status: n.status, meta: n.actions[0] || {} }
+          })),
+          edges: edges.map(e => ({ ...e, animated: true }))
+        });
+      }
+      if (data.event === 'status_update') {
+        set({ executionStatus: data.payload });
+        if (data.payload === 'completed') set({ isThinking: false });
+      }
+    };
+    set({ eventSource: es });
+  },
+
+  stopSSEStream: () => {
+    if (get().eventSource) {
+      get().eventSource.close();
+      set({ eventSource: null });
+    }
+  },
+
+  // --- ГЕНЕРАТОР ГРАФА ---
+  // Тепер функція ПРИЙМАЄ реальний yaml від бекенду
+  renderYamlTrace: (realYamlString) => {
+    try {
+      // Парсимо те, що прийшло від Іллі, а не мок!
+      const data = yaml.load(realYamlString);
+
+      const parsedNodes = data.nodes.map((n, idx) => ({
+        id: n.id,
+        type: n.type || 'customNode',
+        position: { x: 250, y: idx * 180 + 50 }, // Якщо Ілля зможе генерувати x,y - взагалі топ
+        data: { label: n.id, status: n.status, meta: n.meta }
+      }));
+
+      const parsedEdges = data.edges.map((e, idx) => ({
+        id: `e-${idx}`,
+        source: e.source,
+        target: e.target,
+        animated: true,
+        data: e.data,
+        style: { stroke: e.source.includes('validator') ? '#ef4444' : '#10b981', strokeWidth: 2 }
+      }));
+
+      set({
+        nodes: parsedNodes,
+        edges: parsedEdges,
+        executionStatus: 'completed',
+        isThinking: false,
+        messages: [...(get().messages || []), { role: 'model', text: "Аналіз завершено. Граф побудовано на основі реальних даних!" }]
+      });
+    } catch (e) {
+      console.error("Помилка парсингу реального YAML:", e);
+      get().addNotification("Бекенд прислав невалідний YAML", "error");
+    }
   }
-}))
+}));
 
-export default useStore
-
+export default useStore;
 ```

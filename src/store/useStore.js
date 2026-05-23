@@ -98,6 +98,10 @@ const useStore = create((set, get) => ({
   sendMessage: async (text) => {
     if (!get().activeAnalysisId) get().createNewAnalysis();
 
+    // Зберігаємо історію до додавання нового повідомлення
+    const currentMessages = get().messages || [];
+    const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
+
     set((state) => ({
       messages: [...(state.messages || []), { role: 'user', text }],
       executionStatus: 'processing',
@@ -107,25 +111,66 @@ const useStore = create((set, get) => ({
     }));
 
     try {
-      // РЕАЛЬНИЙ ЗАПИТ ДО БЕКЕНДУ ІЛЛІ
-      const response = await fetch('http://localhost:8000/api/v1/orchestrator/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: text })
-      });
+      // Використовуємо CopilotAPI для чату (синхронно тепер)
+      const { CopilotAPI } = await import('../api/services');
+      const response = await CopilotAPI.chat(text, "", "", history);
+      
+      const responseText = response.text || response;
+      
+      set((state) => ({
+        messages: [...(state.messages || []), { role: 'model', text: responseText }],
+        isThinking: false
+      }));
 
-      const responseData = await response.json();
-
-      // Ілля повертає рядок YAML
-      const yamlFromBackend = responseData.yaml_graph;
-
-      // Передаємо його в нашу функцію малювання!
-      get().renderYamlTrace(yamlFromBackend);
+      // Якщо AI тригернув виконання, він зазвичай повертає текст із посиланням на віджет або таск ID
+      const match = responseText.match(/widget\/([a-f0-9-]+)/);
+      if (match && match[1]) {
+         const jobId = match[1];
+         // Тут можна було б запустити SSE, але ми також маємо /orchestrator/run для сумісності
+         // Запустимо "фіктивний" запуск оркестратора для сумісності з UI-компонентами
+         get().startSSEStream(jobId);
+      }
 
     } catch (error) {
       console.error("Помилка API:", error);
       set({ isThinking: false });
-      get().addNotification("Помилка зв'язку з Оркестратором", "error");
+      get().addNotification("Помилка зв'язку з Копілотом", "error");
+    }
+  },
+
+  // --- SSE STREAMING (Відновлено) ---
+  eventSource: null,
+  startSSEStream: (jobId) => {
+    get().stopSSEStream();
+    const baseUrl = window.location.hostname === 'localhost' ? 'http://localhost:8000' : '';
+    const es = new EventSource(`${baseUrl}/api/v1/stream/${jobId}`);
+    
+    es.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (data.event === 'graph_update') {
+        const { nodes, edges } = data.payload;
+        set({ 
+          nodes: nodes.map((n, idx) => ({
+            id: n.id,
+            type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
+            position: { x: 250, y: idx * 180 + 50 },
+            data: { label: n.label, status: n.status, meta: n.actions[0] || {} }
+          })),
+          edges: edges.map(e => ({ ...e, animated: true }))
+        });
+      }
+      if (data.event === 'status_update') {
+        set({ executionStatus: data.payload });
+        if (data.payload === 'completed') set({ isThinking: false });
+      }
+    };
+    set({ eventSource: es });
+  },
+
+  stopSSEStream: () => {
+    if (get().eventSource) {
+      get().eventSource.close();
+      set({ eventSource: null });
     }
   },
 

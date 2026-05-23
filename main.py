@@ -25,12 +25,13 @@ async def main():
     conf_consumer = {
         'bootstrap.servers': kafka_servers,
         'group.id': 'nexus-autonomous-worker',
-        'auto.offset.reset': 'earliest'
+        'auto.offset.reset': 'latest'
     }
     
     producer = Producer({'bootstrap.servers': kafka_servers})
     consumer = Consumer(conf_consumer)
-    consumer.subscribe(['copilot-requests'])
+    # Listen to execution tasks only, chat is handled by backend
+    consumer.subscribe(['agent-tasks'])
 
     qdrant_host = os.getenv("QDRANT_HOST", "localhost")
     qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
@@ -50,10 +51,9 @@ async def main():
     
     engine = AgentEngine(api_key=api_key, kafka_producer=producer, memory=memory, available_tools=tools_dict)
     tool_generator = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
-    copilot = CopilotEngine(api_key=api_key, tool_generator=tool_generator)
     orchestrator = DagOrchestrator(agent_engine=engine, tool_generator=tool_generator, tool_registry=tool_registry)
 
-    print("🚀 NEXUS Autonomous Worker із Менеджером Фаз запущено!")
+    print("🚀 NEXUS Autonomous Worker (Task Listener) запущено!")
 
     run = True
     def stop(s, f): nonlocal run; run = False
@@ -68,44 +68,15 @@ async def main():
             payload = json.loads(msg.value().decode('utf-8'))
             task_id = payload.get("task_id", "unknown")
 
-            if topic == 'copilot-requests':
-                try:
-                    response = await copilot.chat(
-                        message=payload.get("message", ""),
-                        active_file=payload.get("context_file", ""),
-                        file_content=payload.get("context_content", ""),
-                        history=payload.get("history", [])
-                    )
-
-                    # Extract Task/Intent
-                    if response.startswith("ACTION_TRIGGER_EXECUTION:"):
-                        task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
-                        
-                        confirm_text = (
-                            f"🚀 План затверджено! Починаю Побудову (ALPHA).\n\n"
-                            f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
-                            f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
-                        )
-                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
-                        
-                        # Запуск Alpha-фази через Оркестратор
-                        asyncio.create_task(orchestrator.run_alpha_phase({"task_summary": task_desc}, task_id))
-                    
-                    elif "Requirements Artifact" in response:
-                        # User feedback on requirement gathering
-                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
-                    
-                    else:
-                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
-                    
-                    producer.flush()
-                except Exception as e:
-                    error_msg = f"❌ Помилка воркера: {str(e)}"
-                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": error_msg}))
-                    producer.flush()
+            if topic == 'agent-tasks':
+                print(f"📥 Отримано нову задачу на виконання: {task_id}")
+                task_desc = payload.get("task_description", "")
+                
+                # Start Alpha execution phase (which triggers the ReAct loop)
+                asyncio.create_task(orchestrator.run_alpha_phase({"task_summary": task_desc}, task_id))
 
         except Exception as e:
-            print(f"❌ Критична помилка: {e}")
+            print(f"❌ Критична помилка циклу воркера: {e}")
             await asyncio.sleep(1)
 
     consumer.close()

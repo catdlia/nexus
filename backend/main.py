@@ -26,6 +26,12 @@ from tools.web_search import WebSearchTool
 from backend.logger import nexus_logger
 from backend.models import WorkflowExecute, ChatRequest
 
+# Import Engines for Synchronous Backend
+from engine.copilot import CopilotEngine
+from engine.tool_generator import ToolGenerator
+from engine.dag_orchestrator import DagOrchestrator
+from engine.react_loop import AgentEngine
+
 CONFIG_DIR = "./backend/configs"
 WORKSPACE_DIR = "./backend/workspace"
 STATIC_DIR = "./backend/static"
@@ -40,29 +46,32 @@ os.makedirs(CONFIG_DIR, exist_ok=True)
 os.makedirs(WORKSPACE_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 
+# Initialize Tooling
 tool_registry = ToolRegistry(
     host=os.getenv("QDRANT_HOST", "localhost"),
     port=int(os.getenv("QDRANT_PORT", 6333))
 )
 
-groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
+api_key = os.getenv("GROQ_API_KEY")
+groq_client = AsyncGroq(api_key=api_key)
+
+# Initialize Engines directly in Backend for Synchronous Response
+tool_gen = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
+copilot = CopilotEngine(api_key=api_key, tool_generator=tool_gen)
+# Worker-like engine for async triggers from backend
+agent_engine = AgentEngine(api_key=api_key, kafka_producer=kafka_producer, memory=None, available_tools={})
+orchestrator = DagOrchestrator(agent_engine=agent_engine, tool_generator=tool_gen, tool_registry=tool_registry)
 
 async def guardrail_check(user_input: str) -> dict:
-    """
-    llama-prompt-guard-2-86m classifier check.
-    """
     try:
-        # We try the specific model, but if it fails (e.g. not found), we fail open
         response = await groq_client.chat.completions.create(
             model="meta-llama/llama-prompt-guard-2-86m",
             messages=[{"role": "user", "content": user_input}]
         )
         label = response.choices[0].message.content.strip().upper()
-        # Extremely lenient: only block if the model explicitly says INJECTION or JAILBREAK
         is_unsafe = "INJECTION" in label or "JAILBREAK" in label
         return {"safe": not is_unsafe, "label": label}
     except Exception as e:
-        # If model is not available or other error, don't block the user
         print(f"Guardrail Bypass (Error: {e})")
         return {"safe": True, "label": "BYPASS"}
 
@@ -73,51 +82,43 @@ async def listen_to_agent_steps():
         'auto.offset.reset': 'latest'
     }
     consumer = Consumer(conf)
-    consumer.subscribe(['agent-steps', 'copilot-responses'])
+    # We only listen to agent-steps now, copilot-responses is synchronous
+    consumer.subscribe(['agent-steps'])
     
     try:
         while True:
             try:
                 msg = await asyncio.to_thread(consumer.poll, 0.5)
                 if msg is None: continue
-                if msg.error(): 
-                    print(f"Kafka error in listener: {msg.error()}")
-                    continue
+                if msg.error(): continue
                 
-                topic = msg.topic()
                 payload = json.loads(msg.value().decode('utf-8'))
                 task_id = payload.get("task_id")
                 if not task_id: continue
 
-                if topic == 'copilot-responses':
-                    COPILOT_RESPONSES[task_id] = payload.get("response", "Без відповіді")
-                    if task_id in COPILOT_EVENTS: COPILOT_EVENTS[task_id].set()
+                if task_id not in WORKFLOW_STATUSES:
+                    WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id}
                 
-                elif topic == 'agent-steps':
-                    if task_id not in WORKFLOW_STATUSES:
-                        WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id}
-                    
-                    step_type = payload.get("step_type")
-                    content = payload.get("content")
+                step_type = payload.get("step_type")
+                content = payload.get("content")
 
-                    if step_type == "node_started":
-                        n_id = content.get("node_id") if isinstance(content, dict) else None
-                        if n_id and n_id not in WORKFLOW_STATUSES[task_id]["active_nodes"]:
-                            WORKFLOW_STATUSES[task_id]["active_nodes"].append(n_id)
-                    elif step_type == "node_finished":
-                        n_id = content.get("node_id") if isinstance(content, dict) else None
-                        if n_id in WORKFLOW_STATUSES[task_id]["active_nodes"]:
-                            WORKFLOW_STATUSES[task_id]["active_nodes"].remove(n_id)
-                    elif step_type == "workflow_completed":
-                        WORKFLOW_STATUSES[task_id]["status"] = "completed"
-                        WORKFLOW_STATUSES[task_id]["active_nodes"] = []
-                    elif step_type in ["error", "workflow_failed"]:
-                        WORKFLOW_STATUSES[task_id]["status"] = "failed"
-                    
-                    WORKFLOW_STATUSES[task_id]["logs"].append(payload)
+                if step_type == "node_started":
+                    n_id = content.get("node_id") if isinstance(content, dict) else None
+                    if n_id and n_id not in WORKFLOW_STATUSES[task_id]["active_nodes"]:
+                        WORKFLOW_STATUSES[task_id]["active_nodes"].append(n_id)
+                elif step_type == "node_finished":
+                    n_id = content.get("node_id") if isinstance(content, dict) else None
+                    if n_id in WORKFLOW_STATUSES[task_id]["active_nodes"]:
+                        WORKFLOW_STATUSES[task_id]["active_nodes"].remove(n_id)
+                elif step_type == "workflow_completed":
+                    WORKFLOW_STATUSES[task_id]["status"] = "completed"
+                    WORKFLOW_STATUSES[task_id]["active_nodes"] = []
+                elif step_type in ["error", "workflow_failed"]:
+                    WORKFLOW_STATUSES[task_id]["status"] = "failed"
+                
+                WORKFLOW_STATUSES[task_id]["logs"].append(payload)
             except Exception as e:
-                print(f"Критична помилка в Kafka Listener: {e}")
-                await asyncio.sleep(1) # Захист від спаму помилками
+                await asyncio.sleep(1)
     finally:
         consumer.close()
 
@@ -152,56 +153,63 @@ async def update_file(p: dict):
     with open(get_safe_path(p['path']), "w") as f: f.write(p.get('content', ''))
     return {"status": "ok"}
 
-# --- Copilot & Workflow ---
+# --- Synchronous Copilot Chat (Bug 2 Fix) ---
 @app.post("/api/v1/copilot/chat")
 async def copilot_chat(data: ChatRequest):
-    print(f"DEBUG: Incoming chat request: {data.message}")
-    # Task 3: Guardrail Check
     safety = await guardrail_check(data.message)
     if not safety["safe"]:
-        # Emit Kafka event to turn node RED
-        rid = str(uuid.uuid4())
-        error_payload = {
-            "task_id": rid,
-            "step_type": "error",
-            "content": f"Safety Violation: {safety['label']}"
-        }
-        kafka_producer.produce("agent-steps", value=json.dumps(error_payload).encode('utf-8'))
-        kafka_producer.flush()
-        
-        raise HTTPException(
-            status_code=400, 
-            detail=f"Safety Filter Blocked: {safety['label']}"
-        )
+        raise HTTPException(status_code=400, detail=f"Safety Filter Blocked: {safety['label']}")
 
-    rid = str(uuid.uuid4())
-    COPILOT_EVENTS[rid] = asyncio.Event()
-    
-    payload = {
-        "task_id": rid, 
-        "message": data.message, 
-        "context_file": data.context_file, 
-        "context_content": data.context_content, 
-        "history": data.history
-    }
-    
-    kafka_producer.produce("copilot-requests", key=rid, value=json.dumps(payload).encode('utf-8'))
-    kafka_producer.flush()
-    
+    # Direct synchronous call to Copilot Engine
     try:
-        # Збільшуємо таймаут до 3-х хвилин, бо моделі треба час на генерацію коду
-        await asyncio.wait_for(COPILOT_EVENTS[rid].wait(), timeout=180.0)
-        return {"text": COPILOT_RESPONSES.pop(rid, "Без відповіді")}
-    except Exception as e:
-        COPILOT_EVENTS.pop(rid, None)
-        raise HTTPException(status_code=504, detail="Таймаут очікування від AI")
+        response = await copilot.chat(
+            message=data.message,
+            active_file=data.context_file or "",
+            file_content=data.context_content or "",
+            history=data.history or []
+        )
+        
+        # If response triggers execution, we use Kafka to tell the worker to start
+        # OR we can just spawn it here if we want full backend-controlled execution
+        if response.startswith("ACTION_TRIGGER_EXECUTION:"):
+            task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
+            task_id = str(uuid.uuid4())
+            
+            # Forward the execution trigger to the worker via Kafka (agent-tasks)
+            payload = {"task_id": task_id, "task_description": task_desc}
+            kafka_producer.produce("agent-tasks", value=json.dumps(payload).encode('utf-8'))
+            kafka_producer.flush()
+            
+            return {
+                "text": f"🚀 План затверджено! Починаю Побудову.\nWidget: http://localhost:8000/api/v1/widget/{task_id}"
+            }
 
-@app.get("/api/v1/workflow/status/{job_id}")
-async def get_status(job_id: str): return WORKFLOW_STATUSES.get(job_id, {"status": "pending"})
+        return {"text": response}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- Compatibility Endpoint (Bug 1 Fix) ---
+@app.post("/api/v1/orchestrator/run")
+async def orchestrator_run(data: dict):
+    """
+    Compatibility endpoint for frontend calls to /orchestrator/run.
+    Returns a mock/default YAML graph to satisfy UI components.
+    """
+    prompt = data.get("prompt", "")
+    mock_yaml = f"""
+name: initial_plan
+nodes:
+  - id: node_init
+    type: MAIN
+    status: completed
+    meta:
+      summary: "Аналіз запиту: {prompt}"
+edges: []
+"""
+    return {"yaml_graph": mock_yaml}
 
 @app.get("/api/v1/tools")
 async def get_tools():
-    """Returns all registered tools for the configuration panel."""
     results, _ = tool_registry.client.scroll(collection_name=tool_registry.collection_name, limit=100)
     return [res.payload for res in results]
 
@@ -211,71 +219,9 @@ async def deploy_agent(agent_id: str):
     return {
         "api_key": api_key,
         "api_endpoint": "/api/v1/copilot/chat",
-        "iframe_code": f'<iframe src="http://localhost:8000/api/v1/widget/{agent_id}" width="400" height="600" style="border:none;border-radius:12px;box-shadow:0 10px 25px rgba(0,0,0,0.5);"></iframe>',
-        "widget_script": f'<script src="http://localhost:8000/static/widget.js" data-agent="{agent_id}" data-key="{api_key}"></script>'
+        "iframe_code": f'<iframe src="http://localhost:8000/api/v1/widget/{agent_id}" width="400" height="600"></iframe>',
+        "widget_script": f'<script src="http://localhost:8000/static/widget.js" data-agent="{agent_id}"></script>'
     }
-
-# --- XAI Graph API (Graph as a Mirror) ---
-@app.get("/api/v1/workflow/graph/{job_id}")
-async def get_xai_graph(job_id: str):
-    if job_id not in WORKFLOW_STATUSES:
-        raise HTTPException(status_code=404, detail="Workflow not found")
-    
-    job_data = WORKFLOW_STATUSES[job_id]
-    nodes_map = {}
-    edges = []
-    
-    current_node_id = None
-    last_node_id = None
-
-    for log in job_data["logs"]:
-        step_type = log.get("step_type")
-        content = log.get("content")
-
-        if step_type == "node_started":
-            node_id = content.get("node_id") if isinstance(content, dict) else str(uuid.uuid4())
-            label = content.get("label", "Крок") if isinstance(content, dict) else "Крок"
-            
-            nodes_map[node_id] = {
-                "id": node_id,
-                "type": "ACTION_EXECUTOR",
-                "data": {"label": label},
-                "status": "processing",
-                "meta": {
-                    "models": ["llama-3.3-70b-versatile"],
-                    "reasoning": "",
-                    "summary": "",
-                    "logs": []
-                }
-            }
-            
-            if last_node_id:
-                edges.append({
-                    "id": f"e-{last_node_id}-{node_id}",
-                    "source": last_node_id,
-                    "target": node_id,
-                    "animated": True
-                })
-                
-            current_node_id = node_id
-
-        elif step_type == "node_finished":
-            if current_node_id and current_node_id in nodes_map:
-                nodes_map[current_node_id]["status"] = "completed"
-                last_node_id = current_node_id
-            current_node_id = None
-            
-        elif current_node_id and current_node_id in nodes_map:
-            target_meta = nodes_map[current_node_id]["meta"]
-            if step_type == "thought":
-                target_meta["reasoning"] += f"{content}\n"
-            elif step_type in ["action", "observation"]:
-                log_entry = json.dumps(content, ensure_ascii=False) if isinstance(content, (dict, list)) else str(content)
-                target_meta["logs"].append(f"[{step_type.upper()}] {log_entry}")
-            elif step_type == "final_answer":
-                target_meta["summary"] = str(content)
-
-    return {"nodes": list(nodes_map.values()), "edges": edges}
 
 # --- SSE Streaming ---
 @app.get("/api/v1/stream/{job_id}")
@@ -302,28 +248,26 @@ async def get_widget(job_id: str):
     <div id="nexus-widget" style="position:fixed;bottom:20px;right:20px;width:300px;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:15px;color:white;font-family:sans-serif;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
         <div style="font-weight:bold;margin-bottom:10px;display:flex;align-items:center;"><span style="width:8px;height:8px;background:#3b82f6;border-radius:50%;margin-right:8px;"></span>NEXUS AGENT</div>
         <div id="chat-box" style="height:200px;overflow-y:auto;font-size:12px;margin-bottom:10px;background:rgba(0,0,0,0.2);padding:5px;border-radius:5px;"></div>
-        <div style="display:flex;gap:5px;">
-            <input id="chat-input" style="flex:1;background:#1e293b;border:1px solid #334155;border-radius:5px;padding:5px;color:white;font-size:12px;" placeholder="Введіть запит...">
-            <button onclick="sendMsg()" style="background:#3b82f6;border:none;border-radius:5px;padding:5px 10px;color:white;cursor:pointer;">Send</button>
-        </div>
         <script>
             async function sendMsg() {{
                 const i = document.getElementById('chat-input');
                 const b = document.getElementById('chat-box');
                 const val = i.value; if(!val) return;
-                b.innerHTML += '<div style="margin-bottom:5px;color:#94a3b8;">You: ' + val + '</div>';
+                b.innerHTML += '<div>You: ' + val + '</div>';
                 i.value = '';
-                try {{
-                    const res = await fetch('/api/v1/copilot/chat', {{
-                        method: 'POST',
-                        headers: {{'Content-Type': 'application/json'}},
-                        body: JSON.stringify({{message: val}})
-                    }});
-                    const data = await res.json();
-                    b.innerHTML += '<div style="margin-bottom:5px;color:#3b82f6;">Agent: ' + data.text + '</div>';
-                }} catch {{ b.innerHTML += '<div>Error</div>'; }}
+                const res = await fetch('/api/v1/copilot/chat', {{
+                    method: 'POST',
+                    headers: {{'Content-Type': 'application/json'}},
+                    body: JSON.stringify({{message: val, history: []}})
+                }});
+                const data = await res.json();
+                b.innerHTML += '<div>Agent: ' + (data.text || data) + '</div>';
             }}
         </script>
+        <div style="display:flex;gap:5px;">
+            <input id="chat-input" style="flex:1;background:#1e293b;border:1px solid #334155;border-radius:5px;padding:5px;color:white;font-size:12px;" placeholder="Введіть запит...">
+            <button onclick="sendMsg()" style="background:#3b82f6;border:none;border-radius:5px;padding:5px 10px;color:white;cursor:pointer;">Send</button>
+        </div>
     </div>
     """
 
