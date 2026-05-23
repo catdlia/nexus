@@ -2,10 +2,12 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models
 from fastembed import TextEmbedding
 import uuid
+from typing import List, Dict, Any
 
 class QdrantMemory:
     """
-    Клас для роботи з векторною базою даних Qdrant з використанням реальних ембедінгів.
+    Клас для роботи з векторною базою даних Qdrant. 
+    Тепер підтримує збереження та отримання контексту задачі.
     """
     def __init__(self, host: str = "localhost", port: int = 6333):
         self.client = QdrantClient(host=host, port=port)
@@ -15,34 +17,25 @@ class QdrantMemory:
 
     @property
     def embedding_model(self):
-        """Ледача ініціалізація моделі ембедінгів"""
         if self._embedding_model is None:
-            print("⏳ Завантаження моделі ембедінгів (це займе кілька секунд)...")
             self._embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
         return self._embedding_model
 
     def _ensure_collection(self):
-        """
-        Перевіряє наявність колекції і створює її з правильним розміром вектора.
-        """
         try:
             if not self.client.collection_exists(self.collection_name):
-                # Розмір вектора для моделі all-MiniLM-L6-v2 - 384
                 self.client.create_collection(
                     collection_name=self.collection_name,
                     vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE),
                 )
-                print(f"✅ Колекція {self.collection_name} створена.")
         except Exception as e:
-            print(f"❌ Помилка при перевірці/створенні колекції: {e}")
+            print(f"Помилка Qdrant: {e}")
 
-    def save_text(self, text: str, metadata: dict = None):
-        """
-        Генерує реальний ембедінг і зберігає текст у Qdrant.
-        """
+    def save_node_result(self, task_id: str, node_id: str, content: str):
+        """Зберігає результат виконання конкретної ноди."""
         try:
-            # Генеруємо реальний вектор
-            embeddings = list(self.embedding_model.embed([text]))
+            # Генеруємо ембедінг для семантичного пошуку в майбутньому
+            embeddings = list(self.embedding_model.embed([content]))
             vector = [float(x) for x in embeddings[0]]
             
             self.client.upsert(
@@ -51,28 +44,54 @@ class QdrantMemory:
                     models.PointStruct(
                         id=str(uuid.uuid4()),
                         vector=vector,
-                        payload={"text": text, **(metadata or {})}
+                        payload={
+                            "task_id": task_id,
+                            "node_id": node_id,
+                            "content": content,
+                            "type": "node_result"
+                        }
                     )
                 ]
             )
         except Exception as e:
-            print(f"❌ Помилка при збереженні в Qdrant: {e}")
+            print(f"Помилка збереження результату ноди: {e}")
 
-    def search(self, query: str, limit: int = 3):
-        """
-        Пошук за реальним вектором запиту.
-        """
+    def get_task_context(self, task_id: str) -> str:
+        """Збирає всі попередні результати по задачі у єдиний контекст."""
         try:
-            # Генеруємо вектор для запиту
-            embeddings = list(self.embedding_model.embed([query]))
-            vector = [float(x) for x in embeddings[0]]
-            
-            results = self.client.search(
+            results, _ = self.client.scroll(
                 collection_name=self.collection_name,
-                query_vector=vector,
-                limit=limit
+                scroll_filter=models.Filter(
+                    must=[
+                        models.FieldCondition(key="task_id", match=models.MatchValue(value=task_id)),
+                        models.FieldCondition(key="type", match=models.MatchValue(value="node_result"))
+                    ]
+                ),
+                limit=100
             )
-            return [res.payload.get("text") for res in results]
+            
+            if not results:
+                return "Попередні кроки відсутні."
+                
+            context = "Контекст попередніх кроків виконання:\n"
+            for res in results:
+                node = res.payload.get("node_id")
+                content = res.payload.get("content")
+                context += f"--- Результат ноди {node} ---\n{content}\n"
+            
+            return context
         except Exception as e:
-            print(f"❌ Помилка при пошуку в Qdrant: {e}")
-            return []
+            print(f"Помилка отримання контексту: {e}")
+            return "Не вдалося отримати контекст."
+
+    def save_text(self, text: str, metadata: dict = None):
+        """Збереження довільного тексту (стара реалізація для сумісності)."""
+        try:
+            embeddings = list(self.embedding_model.embed([text]))
+            vector = [float(x) for x in embeddings[0]]
+            self.client.upsert(
+                collection_name=self.collection_name,
+                points=[models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload={"text": text, **(metadata or {})})]
+            )
+        except Exception as e:
+            print(f"Помилка Qdrant: {e}")
