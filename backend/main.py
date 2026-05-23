@@ -142,7 +142,7 @@ async def search_tools(q: str):
 
 
 # ==========================================
-# Helpers
+# Helperss
 # ==========================================
 
 def get_safe_path(path: str) -> str:
