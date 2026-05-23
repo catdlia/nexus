@@ -230,16 +230,19 @@ const useStore = create((set, get) => ({
         data: { 
           label: node.id,
           model: node.model_config?.model || 'gemini-2.5-flash',
-          instruction: node.instruction || ''
+          instruction: node.instruction || '',
+          logs: node.logs || []
         },
       }))
 
       const newEdges = (data.edges || []).map((edge, index) => ({
-        id: `e-${edge.source}-${edge.target}-${index}`,
+        id: \`e-\${edge.source}-\${edge.target}-\${index}\`,
         source: edge.source,
         target: edge.target,
+        sourceHandle: edge.sourceHandle || 'bottom',
+        targetHandle: edge.targetHandle || 'top',
         animated: true,
-        style: { stroke: edge.source.includes('main') ? '#ef4444' : '#eab308', strokeWidth: 1.5 },
+        style: { stroke: edge.source.includes('input') ? '#10b981' : edge.source.includes('qwen') || edge.source.includes('gemini') || edge.source.includes('groq') ? '#3b82f6' : '#a855f7', strokeWidth: 1.5 },
       }))
 
       set({ nodes: newNodes, edges: newEdges })

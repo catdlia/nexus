@@ -10,12 +10,15 @@ import useStore from '../../store/useStore'
 import MainNode from './nodes/MainNode'
 import SummaryNode from './nodes/SummaryNode'
 import CriticNode from './nodes/CriticNode'
+import ActionNode from './nodes/ActionNode'
 import NodePalette from './NodePalette'
 
 const nodeTypes = {
   MAIN: MainNode,
   SUMMARY: SummaryNode,
   CRITIC: CriticNode,
+  CRITIC_GUARDRAIL: CriticNode,
+  ACTION_EXECUTOR: ActionNode,
 }
 
 const FlowCanvasInner = () => {
