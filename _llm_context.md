@@ -4,41 +4,42 @@
 ```text
 ./
     README.md
-    SYSTEM.md
-    main.py
-    FRONT.md
-    GEMINI.md
-    NODE_BLOCKS.md
-    architecture-draft.md
     index.html
     package-lock.json
     package.json
     postcss.config.js
     tailwind.config.js
     vite.config.js
+    FRONT.md
+    GEMINI.md
+    NODE_BLOCKS.md
+    SYSTEM.md
     docker-compose.yml
-    archit.md
-    architecture.md
-    dialogue-droch.md
+    main.py
+    final_architecture.md
     tools/
         base_tool.py
         web_search.py
         file_system.py
-        python_executor.py
         http_request.py
+        python_executor.py
     vector_db/
         memory.py
         tool_registry.py
     engine/
-        react_loop.py
+        dag_orchestrator.py
+        copilot.py
         graph_compiler.py
+        react_loop.py
+        tool_generator.py
+        consensus.py
     k8s/
         frontend-deployment.yaml
         frontend-service.yaml
     src/
-        App.jsx
         index.css
         main.jsx
+        App.jsx
         api/
             client.js
             services.js
@@ -46,8 +47,8 @@
             editor/
                 MonacoWrapper.jsx
             flow/
-                FlowCanvas.jsx
                 NodePalette.jsx
+                FlowCanvas.jsx
                 nodes/
                     CriticNode.jsx
                     MainNode.jsx
@@ -59,10 +60,11 @@
         store/
             useStore.js
     backend/
-        kafka_producer.py
         logger.py
-        main.py
         models.py
+        kafka_producer.py
+        main.py
+    workspace/
 ```
 
 ### File Contents:
@@ -72,827 +74,6 @@
 # ai-test
 
 AI CI/CD Pipeline
-```
-
-**File: `SYSTEM.md`**
-```markdown
-# AI CI/CD Pipeline — System Architecture
-
-## Overview
-
-This is a self-hosted AI-powered CI/CD pipeline running on a hybrid Kubernetes cluster. It automatically reviews pull requests using multiple LLM models, blocks merges on critical vulnerabilities, builds Docker images, and deploys applications — all triggered by git events.
-
----
-
-## Infrastructure
-
-### Nodes
-
-| Node | Role | Arch | Location |
-|------|------|------|----------|
-| `cicd-master` | K3s Master + Control Plane | amd64 | DigitalOcean Droplet (165.232.70.148) |
-| `armbian` | K3s Worker (Edge) | arm64 | X96 Mini TV Box (home network) |
-
-Nodes are connected via **Tailscale VPN**:
-- Master Tailscale IP: `100.87.178.35`
-- Worker Tailscale IP: `100.83.209.28`
-
-K3s uses `--flannel-iface=tailscale0` so all pod traffic routes through the encrypted VPN tunnel.
-
----
-
-## Services
-
-### Forgejo (VCS)
-- **URL**: `http://forgejo.100.87.178.35.nip.io`
-- **Namespace**: `forgejo`
-- **Internal**: `http://forgejo-http.forgejo.svc.cluster.local:3000`
-- Self-hosted Git server (GitHub alternative)
-- Protected branches: `main` and `dev` require 1 approval, no direct push
-- Sends webhook events to `webhook-svc` on every PR and push
-
-### Kafka (Message Bus)
-- **Namespace**: `kafka`
-- **Internal**: `kafka.kafka.svc.cluster.local:9092`
-- **Mode**: KRaft (no ZooKeeper), PLAINTEXT, single node
-- **Topics**:
-  - `ai-review` — triggered on PR open/update
-  - `docker-build` — triggered on push to `main` or `dev`
-
-### Webhook Service (`webhook-svc`)
-- **Type**: FastAPI + uvicorn
-- **Internal**: `http://webhook-svc.default.svc.cluster.local:8000`
-- **Node**: amd64 (master)
-- Receives Forgejo webhook HTTP POST requests
-- Parses event type and branch, produces structured messages to Kafka
-- Logic:
-  - PR to `dev` → `ai-review` topic with `pr_type: feature_to_dev`, `emoji: 🟦`
-  - PR to `main` → `ai-review` topic with `pr_type: dev_to_main`, `emoji: 🟨`
-  - Push to `dev` or `main` → `docker-build` topic
-
-### AI Agent (`ai-agent`)
-- **Type**: Python asyncio service (runs as systemd on master host, not in K8s)
-- **Systemd unit**: `/etc/systemd/system/ai-agent.service`
-- **Venv**: `/root/cicd-project/venv`
-- **Kafka group**: `ai-agent-final-group`
-- Consumes `ai-review` topic
-- For each PR:
-  1. Fetches `.diff` from Forgejo API
-  2. Clones full repo into `/tmp/repo-{pr_number}/`, checks out PR branch
-  3. Sends diff to **4 Groq models** in parallel (async)
-  4. Sends diff + full codebase to **Gemini CLI** via subprocess (sync, in executor)
-  5. Aggregates results, checks for critical keywords
-  6. Posts formatted Markdown comment to PR via Forgejo API
-  7. Posts `REQUEST_CHANGES` or `APPROVED` review via Forgejo API
-
-#### Groq Models (Micro-Review — diff only)
-```
-meta-llama/llama-4-scout-17b-16e-instruct
-llama-3.3-70b-versatile
-openai/gpt-oss-120b
-qwen/qwen3-32b
-```
-
-#### Gemini CLI (Macro-Review — full codebase + diff)
-- Runs as: `cat prompt.txt | gemini -p "..." --skip-trust`
-- Authenticated via Google account session on host
-- Sees entire repository for architectural analysis
-
-#### Critical Vulnerability Detection
-Keywords that trigger blocking:
-```python
-["sql injection", "remote code execution", "rce", "eval(",
- "критична вразливість", "критична помилка", "небезпечна"]
-```
-If detected → PR gets `REQUEST_CHANGES` review → merge blocked by branch protection.
-
-### Deployer (`ai-deployer`)
-- **Type**: Python service in K8s Deployment
-- **Namespace**: `default`
-- **Node**: amd64 (master)
-- **Kafka group**: `deployer-group`
-- Consumes `docker-build` topic
-- For each push to `main`/`dev`:
-  1. Clones repo
-  2. Checks for `Dockerfile` (skips if missing)
-  3. Runs `docker build` via mounted `/var/run/docker.sock`
-  4. Imports image into K3s containerd via `k3s ctr images import`
-  5. Runs `kubectl set image deployment/{app_name}` or creates new Deployment
-- Uses kubeconfig mounted as ConfigMap with Tailscale IP (`100.87.178.35:6443`)
-
-### Telegram Bot (`tg-bot`)
-- **Type**: aiogram 3 + KafkaConsumer
-- **Node**: arm64 (X96 worker) — runs on edge device at home
-- **Kafka group**: `tg-bot-final-group`
-- Consumes both `ai-review` and `docker-build` topics
-- Sends notifications to Telegram group:
-  - 🟦 New PR feature → dev
-  - 🟨 New PR dev → main
-  - 🟩 Merge to main (deploy triggered)
-  - 🟨 Merge to dev
-
----
-
-## Event Flow
-
-```
-Developer pushes feature branch
-        │
-        ▼
-Forgejo detects push → developer opens PR (feature → dev)
-        │
-        ▼
-Forgejo sends webhook POST to webhook-svc:8000/webhook
-        │
-        ▼
-webhook-svc produces message to Kafka topic: ai-review
-        │
-        ├──────────────────────────────────┐
-        ▼                                  ▼
-ai-agent consumes                    tg-bot consumes
-        │                                  │
-        ▼                                  ▼
-Fetches diff + clones repo         Sends 🟦 to Telegram
-        │
-        ├─────────────────────┐
-        ▼                     ▼
-Groq API (4 models)    Gemini CLI (full context)
-        │                     │
-        └──────────┬──────────┘
-                   ▼
-        Aggregated review comment
-        posted to PR in Forgejo
-                   │
-                   ▼
-        Critical? → REQUEST_CHANGES (merge blocked)
-        Clean?   → APPROVED
-
-─────────── After PR is approved and merged ───────────
-
-Forgejo push event → webhook-svc → docker-build topic
-        │
-        ├──────────────────────────────────┐
-        ▼                                  ▼
-ai-deployer consumes               tg-bot sends 🟩
-        │
-        ▼
-git clone → docker build → k3s import → kubectl set image
-```
-
----
-
-## Branch Strategy
-
-```
-main     ← production (auto-deploy on merge)
-  ↑         requires 1 approval, no direct push
-dev      ← integration branch
-  ↑         requires 1 approval, no direct push
-feature/* ← developer working branches (free push)
-```
-
----
-
-## API Endpoints Used
-
-### Forgejo REST API (`/api/v1/`)
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/repos/{owner}/{repo}/pulls/{index}.diff` | Fetch PR diff |
-| GET | `/repos/{owner}/{repo}/pulls/{index}` | Get PR metadata + HEAD sha |
-| POST | `/repos/{owner}/{repo}/issues/{index}/comments` | Post review comment |
-| POST | `/repos/{owner}/{repo}/pulls/{index}/reviews` | Post approval/block |
-| POST | `/repos/{owner}/{repo}/branches` | Create branch |
-| POST | `/repos/{owner}/{repo}/branch_protections` | Set branch protection |
-| PATCH | `/repos/{owner}/{repo}/branch_protections/{name}` | Update protection |
-
----
-
-## Environment Variables
-
-### ai-agent (systemd)
-```
-KAFKA_BROKER=10.43.33.220:9092
-FORGEJO_URL=http://10.43.42.42:3000
-FORGEJO_TOKEN=aecf2e83a87a84b43598a3efd7dda1469133813a
-GROQ_API_KEY=gsk_...
-```
-
-### ai-deployer (K8s)
-```
-KAFKA_BROKER=kafka.kafka.svc.cluster.local:9092
-KUBECONFIG=/root/.kube/config  (mounted ConfigMap)
-```
-
-### tg-bot (K8s, arm64 node)
-```
-KAFKA_BROKER=kafka.kafka.svc.cluster.local:9092
-BOT_TOKEN=hardcoded in bot.py (known issue — move to secret)
-CHAT_ID=hardcoded in bot.py (known issue — move to secret)
-```
-
----
-
-## Known Issues / Tech Debt
-
-- `BOT_TOKEN` and `CHAT_ID` are hardcoded in `bot.py` — should be Kubernetes Secrets
-- Gemini CLI daily quota limits on free tier — authenticated via Google account session
-- `ai-agent` runs as systemd (not K8s) because Gemini CLI requires host session auth
-- Kafka single-node (no replication) — not production-grade
-- Bitnami Kafka image availability issues — using custom single-node manifest
-- `/etc/hosts` manually patched on master for Kubernetes DNS resolution from host
-
----
-
-## File Structure
-
-```
-/root/cicd-project/
-├── webhook/
-│   ├── webhook.py        # FastAPI webhook receiver
-│   ├── Dockerfile
-│   └── requirements.txt
-├── agent/
-│   ├── agent.py          # AI review agent (systemd)
-│   └── agent-deploy.yaml # (legacy K8s manifest)
-├── deployer/
-│   ├── deployer.py       # Docker build + K8s deploy
-│   ├── Dockerfile
-│   ├── deployer-deploy.yaml
-│   └── kubeconfig        # K3s config with Tailscale IP
-└── venv/                 # Python venv for agent
-
-/root/tgbot/              # on armbian (X96)
-├── bot.py
-└── Dockerfile
-```
-
----
-
-## Cluster State Commands
-
-```bash
-# All pods
-kubectl get pods -A
-
-# Logs
-kubectl logs -f deployment/webhook-deploy
-kubectl logs -f deployment/ai-deployer
-kubectl logs -f deployment/tg-bot
-journalctl -u ai-agent -f
-
-# Kafka consumer groups lag
-kubectl exec -it -n kafka deployment/kafka -- \
-  /opt/bitnami/kafka/bin/kafka-consumer-groups.sh \
-  --bootstrap-server localhost:9092 --list
-
-# Services
-kubectl get svc -A
-```
-
-```
-
-**File: `main.py`**
-```python
-import asyncio
-import json
-import os
-import signal
-from dotenv import load_dotenv
-from confluent_kafka import Consumer, Producer
-from vector_db.memory import QdrantMemory
-from vector_db.tool_registry import ToolRegistry
-from tools.web_search import WebSearchTool
-from tools.file_system import FileSystemTool
-from tools.python_executor import PythonExecutorTool
-from tools.http_request import HttpTool
-from engine.react_loop import AgentEngine
-from engine.graph_compiler import GraphCompiler
-
-load_dotenv()
-
-async def main():
-    kafka_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-    
-    conf_consumer = {
-        'bootstrap.servers': kafka_servers,
-        'group.id': 'nexus-core-group',
-        'auto.offset.reset': 'earliest'
-    }
-    
-    producer = Producer({'bootstrap.servers': kafka_servers})
-    consumer = Consumer(conf_consumer)
-    consumer.subscribe(['graph-generation-requests', 'node-execution-requests'])
-
-    qdrant_host = os.getenv("QDRANT_HOST", "localhost")
-    qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
-    
-    memory = QdrantMemory(host=qdrant_host, port=qdrant_port)
-    
-    # 1. Ініціалізуємо всі доступні інструменти
-    tools_dict = {
-        "web_search": WebSearchTool(),
-        "file_system": FileSystemTool(),
-        "python_executor": PythonExecutorTool(),
-        "http_request": HttpTool()
-    }
-    
-    tool_registry = ToolRegistry(host=qdrant_host, port=qdrant_port)
-    # Реєструємо інструменти в Qdrant
-    for tool_name, tool_instance in tools_dict.items():
-        tool_registry.register_tool(tool_instance)
-
-    api_key = os.getenv("GROQ_API_KEY")
-    compiler = GraphCompiler(api_key=api_key, tool_registry=tool_registry)
-    
-    # 2. Передаємо словник реальних інструментів у рушій
-    engine = AgentEngine(
-        api_key=api_key, 
-        kafka_producer=producer, 
-        memory=memory, 
-        available_tools=tools_dict
-    )
-
-    print("🚀 NEXUS Core Worker запущено! (Real Tool Execution Enabled)")
-
-    run = True
-    def stop(s, f): nonlocal run; run = False
-    signal.signal(signal.SIGINT, stop)
-
-    try:
-        while run:
-            msg = await asyncio.to_thread(consumer.poll, 1.0)
-            if msg is None or msg.error(): continue
-
-            topic = msg.topic()
-            data = json.loads(msg.value().decode('utf-8'))
-            task_id = data.get("task_id", "unknown")
-
-            if topic == 'graph-generation-requests':
-                graph = await compiler.compile_graph(data.get("prompt"))
-                producer.produce('graph-generated', key=task_id, value=json.dumps({"task_id": task_id, "yaml": graph}))
-                producer.flush()
-
-            elif topic == 'node-execution-requests':
-                node_type = data.get("node_type", "MAIN")
-                requested_tool_names = data.get("tools", []) # Наприклад: ["web_search", "http_request"]
-                
-                # 3. Витягуємо JSON-схеми запрошених інструментів з реєстру
-                schemas_list = []
-                for t_name in requested_tool_names:
-                    schema = tool_registry.get_tool_schema(t_name)
-                    if schema:
-                        schemas_list.append(schema)
-                    else:
-                        print(f"⚠️ Попередження: Схему для інструмента '{t_name}' не знайдено в реєстрі.")
-
-                await engine.run(
-                    task_id=task_id,
-                    prompt=data.get("prompt"),
-                    node_type=node_type,
-                    tools=schemas_list # Передаємо готові схеми для LLM
-                )
-    finally:
-        consumer.close()
-
-if __name__ == "__main__":
-    asyncio.run(main())
-
-```
-
-**File: `FRONT.md`**
-```markdown
-
-# FRONTEND TECHNICAL ARCHITECTURE (React + Monaco + REST)
-
-## 1. Overview
-
-This document defines the highly detailed technical implementation strategy for the NEXUS IDE frontend. It transitions the visual prototype into a fully functional, production-ready React application. The architecture relies on strict component separation, bidirectional state synchronization between visual graphs and configuration files, and robust REST APIs.
-
-## 2. Core Technology Stack & Libraries
-
-* **Framework:** React 18 (Vite, TypeScript recommended for strict typing)
-* **Styling:** Tailwind CSS + `clsx` & `tailwind-merge` (for dynamic glassmorphism class construction)
-* **Code Editor:** `@monaco-editor/react` (v4.6+)
-* **Graph Engine:** `reactflow` (v11+)
-* **State Management:** `zustand` (v4+)
-* **Data Parsing:** `js-yaml` (for serialization/deserialization)
-* **Icons:** `lucide-react` (or inline SVGs matching the premium design)
-
-## 3. Component Tree Architecture
-
-The application should be heavily modularized.
-
-```text
-src/
-├── components/
-│   ├── layout/
-│   │   ├── Sidebar.tsx        # File tree and workspace commands
-│   │   ├── TopTabs.tsx        # Tab switching logic (Code vs Graph)
-│   │   └── CopilotPanel.tsx   # Right-side AI chat interface
-│   ├── editor/
-│   │   └── MonacoWrapper.tsx  # Configured Monaco editor instance
-│   ├── flow/
-│   │   ├── FlowCanvas.tsx     # React Flow wrapper
-│   │   ├── nodes/             # Custom glassmorphism node components
-│   │   │   ├── MainNode.tsx
-│   │   │   ├── SummaryNode.tsx
-│   │   │   └── CriticNode.tsx
-│   │   └── edges/             # Custom glowing edges
-│   └── shared/
-│       └── HexagonIcon.tsx    # Reusable UI assets
-
-```
-
-## 4. State Management (Zustand Store)
-
-A single global store should manage the IDE state to prevent prop drilling.
-
-```typescript
-interface NexusStore {
-  // UI State
-  activeTab: 'code' | 'graph';
-  setActiveTab: (tab: 'code' | 'graph') => void;
-  
-  // File System State
-  activeFilePath: string | null;
-  fileContent: string;
-  setFileContent: (content: string) => void;
-  
-  // Graph State (React Flow)
-  nodes: Node[];
-  edges: Edge[];
-  onNodesChange: (changes: NodeChange[]) => void;
-  onEdgesChange: (changes: EdgeChange[]) => void;
-  
-  // Sync Logic
-  syncYamlToGraph: (yamlString: string) => void;
-  syncGraphToYaml: () => string; // Returns YAML string
-}
-
-```
-
-## 5. Bidirectional Sync Logic (YAML <-> React Flow)
-
-This is the most critical engineering challenge.
-
-### A. YAML to Graph (Parsing)
-
-Triggered when the user opens `agent_flow.yaml` or edits it in Monaco.
-
-1. Use `js-yaml.load(yamlString)`.
-2. Iterate over `parsedData.nodes`:
-* Map `type` to React Flow `nodeTypes` (e.g., `MAIN` -> `MainNode`).
-* Apply layout algorithm (e.g., `dagre`) or static predefined `x, y` positions if missing.
-* Map `model`, `instruction` to `data` payload for the custom node component.
-
-
-3. Iterate over `parsedData.edges`:
-* Map `source` and `target` to React Flow edge format.
-* Apply custom edge styling (e.g., animated glow).
-
-
-
-### B. Graph to YAML (Serialization)
-
-Triggered when the user drags a node, connects an edge, or clicks "Sync to YAML".
-
-1. Extract relevant data from Zustand `nodes` array (ignoring UI-only props like `selected`, `dragging`).
-2. Extract connections from `edges` array.
-3. Construct a clean JS Object matching the `NODE_BLOCKS.md` schema.
-4. Use `js-yaml.dump(cleanObject)` and send via `PUT /api/fs`.
-
-## 6. Monaco Editor Deep Integration
-
-* **Theme Initialization:** Hook into Monaco's `beforeMount` to define a custom theme (`NexusDark`) that matches `#0A0A0E` background and uses custom token colors for Python/YAML.
-* **Auto-Resize:** Ensure `<Editor />` is wrapped in a container with `flex-1 overflow-hidden` and uses the `AutomaticLayout` prop.
-* **Debounced Save:** Wrap the `onChange` event in a 1000ms debounce function to prevent spamming the REST API while the user types.
-
-## 7. REST API Architecture (Strict Payloads)
-
-### A. File System
-
-* **`GET /api/fs/tree`**
-* *Response:* `[{ "name": "core_logic", "type": "dir", "children": [...] }, ...]`
-
-
-* **`GET /api/fs/file?path={string}`**
-* *Response:* `{ "content": "import pandas...", "last_modified": 1715420000 }`
-
-
-* **`PUT /api/fs/file`**
-* *Payload:* `{ "path": "workflows/agent_flow.yaml", "content": "name: pipeline..." }`
-* *Response:* `200 OK`
-
-
-
-### B. Copilot & AI Execution
-
-* **`POST /api/copilot/chat`**
-* *Payload:* `{ "message": "Optimize this", "context": { "file": "main.py", "content": "..." } }`
-* *Response:* `{ "role": "model", "text": "Here is the optimized code..." }`
-
-
-* **`POST /api/workflow/execute`**
-* *Payload:* `{ "entry_node": "node_main_1" }`
-* *Response:* `{ "job_id": "job-12345" }`
-
-
-
-### C. Execution Telemetry (Polling)
-
-* **`GET /api/workflow/status?job_id=job-12345`** (Polled every 2s)
-* *Response:*
-```json
-{
-  "status": "running",
-  "active_nodes": ["node_summary_1"],
-  "logs": ["[10:00:01] MAIN finished", "[10:00:02] SUMMARY started"],
-  "telemetry": { "tokens_used": 1540 }
-}
-
-```
-
-
-
-
-
-## 8. Development Phasing for CLI Agent
-
-**Instruct the AI CLI to build the app in the exact following order:**
-
-1. **Phase 1: Foundation (Vite + Tailwind + Zustand)**
-* Scaffold the app, set up Tailwind colors (`#0A0A0E`, `#10b981`, etc.).
-* Create the base Layout (`Sidebar`, `CopilotPanel`, central area).
-* Implement the Zustand store skeleton.
-
-
-2. **Phase 2: Editor Integration**
-* Integrate `@monaco-editor/react`.
-* Implement custom theme and tab-switching logic.
-* Mock the `GET /api/fs/file` to display dummy code.
-
-
-3. **Phase 3: React Flow & Custom Nodes**
-* Build the custom node components (`node-block` CSS class from prototype).
-* Render static data in the Flow view.
-
-
-4. **Phase 4: The YAML Bridge (The core feature)**
-* Integrate `js-yaml`.
-* Write the exact mapping functions: `parseYamlToGraph` and `serializeGraphToYaml`.
-* Bind these functions to Monaco's `onChange` and React Flow's `onNodesChange`.
-
-
-5. **Phase 5: Copilot & REST API**
-* Build the Chat UI interactions.
-* Hook up `fetch` requests for actual backend logic (or mock if backend is not ready).
-* Implement the polling loop for execution status.
-
-
-
-```
-
-Сподіваюсь, цей варіант ідеально підійде для прямого копіювання у ваш проєкт. Успіхів з хакатоном!
-
-```
-```
-
-**File: `GEMINI.md`**
-```markdown
-# SYSTEM INSTRUCTION FOR CLI AGENT: NEXUS IDE FRONTEND BUILD
-
-## 1. Role & Objective
-You are an Expert Frontend Engineer and React Architect. Your objective is to build the "NEXUS IDE", a Web IDE for visual AI agent orchestration.
-You must transition a static HTML/Tailwind prototype into a production-ready React 18 application (using Vite) while strictly adhering to the provided architecture and node schemas.
-
-## 2. Context Files to Ingest
-Before writing any code, you MUST read and analyze the following files in the repository:
-1. `design.html` - Contains the exact DOM structure, Tailwind classes, glassmorphism CSS, and layout logic. Your React components MUST look exactly like this.
-2. `FROM.md` (Frontend Architecture Spec) - Defines the component tree, Zustand state management, bidirectional YAML<->Graph sync logic, and REST API payloads.
-3. `NODE_BLOKS.md` - Defines the strict schema for the nodes that need to be parsed from YAML into the React Flow graph.
-
-## 3. Technology Stack Requirements
-* **Build Tool:** Vite (React + TypeScript/JavaScript)
-* **Styling:** Tailwind CSS (extract custom styles from `design.html` into `index.css`)
-* **Dependencies to Install:** * `@monaco-editor/react` (Code Editor)
-  * `reactflow` (Node Graph)
-  * `zustand` (State Management)
-  * `js-yaml` (Data Parsing)
-  * `lucide-react` (Icons)
-  * `clsx`, `tailwind-merge` (Class manipulation)
-
-## 4. Execution Plan (Follow Strictly)
-
-### Phase 1: Initialization & Layout
-1. Initialize a Vite React project in the current directory (do not overwrite `.venv`).
-2. Install the required dependencies.
-3. Extract the custom CSS from `<style>` in `design.html` and place it in the global stylesheet.
-4. Break down `design.html` into layout components: `Sidebar`, `TopTabs`, `CopilotPanel`. Assemble them in `App.jsx`.
-
-### Phase 2: State Management (Zustand)
-1. Create `store.js` using Zustand.
-2. Implement the state exactly as defined in `FROM.md` (activeTab, activeFilePath, fileContent, nodes, edges).
-
-### Phase 3: Monaco Editor Integration
-1. Create `MonacoWrapper.jsx` to replace the static `<pre>` code block from `design.html`.
-2. Bind the editor's value to the Zustand store (`fileContent`).
-
-### Phase 4: React Flow & Custom Nodes
-1. Create custom React Flow node components (`MainNode.jsx`, `SummaryNode.jsx`, `CriticNode.jsx`).
-2. Apply the exact CSS classes and structure from the `.node-block` elements in `design.html` to these React components.
-3. Set up the `FlowCanvas.jsx` to render the nodes and edges from the Zustand store.
-
-### Phase 5: The YAML Bridge
-1. Implement the `js-yaml` parsing logic to convert the `agent_flow.yaml` schema (from `NODE_BLOKS.md`) into React Flow nodes/edges.
-2. Ensure bidirectional synchronization.
-
-## 5. Strict Constraints
-* **NO DESIGN DEVIATION:** The final React app must look 100% identical to `design.html`. Keep the `#0A0A0E` background, glassmorphism panels (`bg-white/[0.02]`), and glowing node borders.
-* **MODULARITY:** Do not dump everything into `App.jsx`. Follow the component tree defined in `FROM.md`.
-* **MOCK API FIRST:** For now, mock the REST API calls (`fetch` wrappers) returning dummy data to ensure the UI is functional.
-
-Execute Phase 1 to Phase 5 sequentially. Confirm completion of each phase.
-```
-
-**File: `NODE_BLOCKS.md`**
-```markdown
-# SYSTEM ARCHITECTURE & ORCHESTRATION
-
-## 1. Integration Pipeline (Frontend to Backend)
-This Visual Agent IDE acts as a frontend interface for complex LLM orchestration. The core synchronization pipeline operates as follows:
-* **State Generation:** The React frontend maintains the node and edge state. Upon execution or export, this visual state is stripped of UI coordinates and compiled into a strict `.yaml` or `.json` configuration file.
-* **Backend Orchestration:** The backend (Python/k3s) reads the YAML and constructs a Directed Acyclic Graph (DAG). It utilizes frameworks like LangGraph (or a high-performance core with state table synchronization) to manage the routing, memory, and execution flow between the LLM agents.
-* **Real-time Sync:** The backend streams execution statuses, token telemetry, and exception logs back to the frontend via WebSockets. This triggers UI updates like "Thinking..." animations, error highlights, or terminal logs.
-
-## 2. Universal Node Schema (Standard Pattern)
-Every node within the YAML configuration must adhere to the following universal data structure. This ensures the backend knows exactly how to configure the model, mount files, and track performance.
-
-```yaml
-- id: "unique_node_identifier"   # e.g., "node_main_1"
-  type: "NODE_CATEGORY"          # e.g., "MAIN", "SUMMARY", "ACTION_EXECUTOR"
-  
-  # 1. Model & Execution Configuration
-  model_config:
-    model: "gemini-2.5-flash"    # Target LLM or execution engine
-    temperature: 0.2             # 0.0 (strict/analytical) to 1.0 (creative)
-    mode: "sync"                 # "sync" (blocking pipeline) or "async" (parallel)
-    
-  # 2. I/O & Prompts
-  instruction: |
-    Multiline system prompt defining the node's exact role and expected output format.
-  context_files:                 # Array of attached knowledge bases or scripts
-    - "Project/FILE.py"
-    - "SKILLS/ML_skill.md"
-  
-  # 3. Telemetry & Limitations (Monitored by backend)
-  performance:
-    max_tokens_out: 4096         # Hard limit for output generation
-    tokens_used_in: 0            # (Dynamic) Updated via WebSocket during execution
-    tokens_used_out: 0           # (Dynamic) Updated via WebSocket during execution
-    execution_time_ms: 0         # (Dynamic) Latency tracking for graph optimization
-```
-## Overview
-This document defines the standard node architecture for the Visual Agent IDE. These nodes represent the building blocks of an AI agent workflow. Each node serves a specific role in the pipeline, parsing structured data (JSON/YAML) and interacting with the frontend UI.
-
-## Node Types & Specifications
-
-### 1. MAIN (Orchestrator / Brain)
-* **Description:** The primary LLM router. Receives the initial prompt, manages token distribution, and delegates tasks to other nodes. It acts as the central decision-maker.
-* **Visual Style:** Green (`#4ADE80`). Large hex or rounded rectangle. Features a "Thinking..." animated state.
-* **Inputs:** `System Prompt`, `User Query`, `Context[]`
-* **Outputs:** `Task_Delegation_JSON`, `Direct_Response`
-* **Metadata:** `Model_Selection` (e.g., Gemini 1.5, GPT-4o), `Token_Limit`, `Temperature`.
-
-### 2. SUMMARY (Reflector / Analyst)
-* **Description:** Analyzes the output and internal reasoning (Chain of Thought) of the MAIN node. It extracts key insights, compresses long outputs to save tokens, and passes this condensed state to peripheral agents.
-* **Visual Style:** Yellow (`#FACC15`). Compact node.
-* **Inputs:** `Raw_LLM_Output`, `Execution_Logs`
-* **Outputs:** `Condensed_Summary_Markdown`, `Key_Insights_Array`
-* **Metadata:** `Attention_Focus` (e.g., >attentive, >creative).
-
-### 3. ACTION_EXECUTOR (The Hands / Runner)
-* **Description:** The execution environment. This node physically runs the scripts generated by the MAIN node. It handles isolated Python execution, SQL queries, or C++ core interactions for system automation tasks.
-* **Visual Style:** Purple or Blue (`#60A5FA` / `#C084FC`). Includes a progress indicator/spinner.
-* **Inputs:** `Executable_Code_String`, `Environment_Variables`
-* **Outputs:** `STDOUT`, `STDERR`, `Execution_Status_Code`
-* **Metadata:** `Runtime_Env` (Python 3.12, SQL Engine, Bash).
-
-### 4. CONTEXT_MEMORY (The Storage / RAG)
-* **Description:** Manages state table synchronization and long-term memory. Connects the workflow to external vector databases, local `.md` skill files (e.g., `ML_skill.md`), or past conversation history.
-* **Visual Style:** Cyan (`#22D3EE`). Stacked database icon.
-* **Inputs:** `Search_Query`, `Relevance_Threshold`
-* **Outputs:** `Retrieved_Documents_Array`, `Context_String`
-* **Metadata:** `Storage_Type` (Local Files, Vector DB, Redis).
-
-### 5. CRITIC_GUARDRAIL (The Validator / Exception Checker)
-* **Description:** The logic and security gatekeeper. Placed after MAIN or ACTION nodes to catch exceptions, prevent memory leaks, validate syntax, and detect hallucinations. If it fails, it reroutes the flow back with an error payload.
-* **Visual Style:** Red (`#F87171`). Hexagon with a warning symbol.
-* **Inputs:** `Pending_Output`, `Validation_Rules`
-* **Outputs:** `Boolean_Pass`, `Error_Feedback_Loop`
-* **Metadata:** `Strictness_Level` (Low, Medium, High).
-
-### 6. HUMAN_IN_THE_LOOP (The Breakpoint)
-* **Description:** Halts the automated execution graph to request manual approval or input from the user via the frontend Chat/Agent Panel.
-* **Visual Style:** Orange (`#FB923C`). Features a pause/breakpoint icon.
-* **Inputs:** `Approval_Request_Message`, `Preview_Data`
-* **Outputs:** `User_Decision` (Approve/Reject/Modify), `Injected_User_Prompt`
-* **Metadata:** `Timeout_Duration`.
-
-### 7. DATA_PARSER (The Formatter)
-* **Description:** Cleans and structures raw LLM text into strict machine-readable formats. Uses regex or strictly typed LLM calls to ensure the output matches a specific schema before sending it to APIs or databases.
-* **Visual Style:** Gray (`#9CA3AF`). Code bracket brackets `{ }` icon.
-* **Inputs:** `Unstructured_Text`, `Target_Schema`
-* **Outputs:** `Validated_JSON`, `Validated_YAML`
-* **Metadata:** `Schema_Definition`.
-```
-
-**File: `architecture-draft.md`**
-```markdown
-# 🏗️ Генеральний план архітектури: Agentic Studio (Extensible Edition)
-
-## 1. Базові сутності (Концепт Агента)
-
-Одиницею нашої системи є **АГЕНТ (Worker Node)** — ізольований Docker-контейнер із Python-рушієм, який спілкується з іншими через шину даних.
-
-Щоб агент був гнучким, його конфігурація розбивається на динамічні блоки:
-
-- **Скіли / Інструменти (Tools):** Масив доступних функцій (напр., `web_search`, `db_query`, `calculator`).
-    
-- **Стек параметрів (Meta Config):** Гнучкий JSON (ключ-значення), який дозволяє додавати будь-які налаштування без зміни схеми БД:
-    
-    - `model_tier`: "fast" (Llama 3) або "smart" (Claude).
-        
-    - `temperature`: 0.7.
-        
-    - `max_retries`: 3 (скільки разів пробувати, якщо API впало).
-        
-- **ВХОДИ / ВИХОДИ (I/O Channels):** Kafka-топіки для підписки (де брати задачу) та публікації (куди віддавати результат).
-    
-
-## 2. Зони відповідальності та Data Flow
-
-### 🎨 Frontend (Візуальний Canvas)
-
-- **Динамічні форми:** Фронтенд не хардкодить поля налаштувань. Він запитує у бекенда `GET /api/tools/schema` (JSON Schema) і на її основі малює чекбокси та повзунки для поточного агента.
-    
-- **Генерація Графа:** При натисканні «Deploy», фронт збирає всі блоки і стрілочки в єдиний JSON-маніфест і відправляє на бекенд.
-    
-
-### 🧠 Orchestrator Backend (FastAPI Core)
-
-- **Валідатор та Маршрутизатор:** Приймає маніфест від фронта. Перевіряє, чи немає петель (замкнених циклів) у стрілочках.
-    
-- **Dynamic Provisioning (Розгортання):** Генерує унікальні імена для Kafka-топіків (зв'язків) і передає конфіги у DevOps-шар для запуску нових контейнерів.
-    
-- **Live Tracking Hub:** Слухає глобальний топік логів і через SSE (Server-Sent Events) або короткі пулинг-запити віддає фронтенду статуси (Крок 1, Крок 2, Помилка) в реальному часі.
-    
-
-### ⚙️ DevOps & Infrastructure (K3s + Kafka)
-
-- **Шина Даних:** Kafka обробляє всі повідомлення (Request-Reply патерн між агентами).
-    
-- **Контейнеризація:** Базовий Docker-образ вміє при старті затягувати свій конфіг (промпт, скіли) і підключатися до потрібних топіків.
-    
-
-## 3. 🚀 Точки розширення (Extensibility Properties)
-
-_Ось те, що врятує нас при масштабуванні функціоналу:_
-## 4. 🛡️ Безпека та Ізоляція (Security Architecture)
-Оскільки агенти виконують автономні дії, ми закладаємо багаторівневу безпеку:
-* **Автентифікація в Kafka:** Всі повідомлення між агентами та оркестратором шифруються через TLS, а доступ до топіків контролюється (щоб ніхто не міг "підкинути" агенту фейкову задачу).
-* **Ізоляція виконання (Sandboxing):** Кожен агент живе в обмеженому середовищі Docker. Ми не використовуємо `shell=True` або `eval()` для виконання завдань, а спираємося виключно на структурований JSON та ізольовані процеси.
-* **Секрети:** Жодних захардкоджених API-ключів. Всі токени (LLM, інструменти) ін'єктуються в контейнери на етапі розгортання через Kubernetes Secrets / .env файли.
-
-### А. Динамічний реєстр інструментів (Tool Registry)
-
-Ми не зашиваємо функції прямо в ядро агента. Створюємо абстрактний клас `BaseTool`. Коли Макс на фронті додає агенту скіл `github_reader`, контейнер просто підтягує відповідний модуль. Це дозволить вам додати хоч 50 нових інструментів, просто дописуючи маленькі функції, не чіпаючи архітектуру.
-
-### Б. Пам'ять та Стан (State Management)
-
-Зараз агенти працюють як "функція" (отримав вхід -> дав вихід). У майбутньому агентам знадобиться контекст розмови.
-
-- **Рішення:** Додаємо абстракцію `MemoryStore`. Для MVP це може бути просто історія повідомлень у змінній `list`, але архітектурно ми закладаємо можливість підключити туди Redis або базу даних для зберігання стану графа виконання.
-    
-
-### В. Відмовостійкість (Dead Letter Queue)
-
-Що, якщо Агент Б впав з помилкою (наприклад, закінчився ліміт токенів), а Агент А вже відправив йому дані?
-
-- **Рішення:** Налаштовуємо в Kafka DLQ (Dead Letter Queue). Якщо агент не може обробити повідомлення 3 рази, воно падає в спец-топік `failed_tasks`. Наш бекенд бачить це і красиво виводить Максу на фронт: _"🚨 Агент Б впав. Причина: Timeout"_. Ніяких прихованих падінь!
-    
-
-### Г. Guardrails (Шар безпеки та лімітів)
-
-Оскільки організатори вимагають правила безпеки, робимо розширюваний Middleware усередині воркера. Перед тим як відправити результат наступному агенту, текст проходить через "Фільтр":
-
-1. Перевірка на токсичність / Prompt Injection.
-    
-2. Перевірка ліміту кроків (`max_steps`).
-    
-3. _Human-in-the-loop:_ Якщо встановлено прапорець `requires_approval`, агент пушить повідомлення в топік `waiting_for_human` і призупиняється, поки з фронта не прийде підтвердження.
-    
-!
 ```
 
 **File: `index.html`**
@@ -4588,6 +3769,631 @@ export default defineConfig({
 
 ```
 
+**File: `FRONT.md`**
+```markdown
+
+# FRONTEND TECHNICAL ARCHITECTURE (React + Monaco + REST)
+
+## 1. Overview
+
+This document defines the highly detailed technical implementation strategy for the NEXUS IDE frontend. It transitions the visual prototype into a fully functional, production-ready React application. The architecture relies on strict component separation, bidirectional state synchronization between visual graphs and configuration files, and robust REST APIs.
+
+## 2. Core Technology Stack & Libraries
+
+* **Framework:** React 18 (Vite, TypeScript recommended for strict typing)
+* **Styling:** Tailwind CSS + `clsx` & `tailwind-merge` (for dynamic glassmorphism class construction)
+* **Code Editor:** `@monaco-editor/react` (v4.6+)
+* **Graph Engine:** `reactflow` (v11+)
+* **State Management:** `zustand` (v4+)
+* **Data Parsing:** `js-yaml` (for serialization/deserialization)
+* **Icons:** `lucide-react` (or inline SVGs matching the premium design)
+
+## 3. Component Tree Architecture
+
+The application should be heavily modularized.
+
+```text
+src/
+├── components/
+│   ├── layout/
+│   │   ├── Sidebar.tsx        # File tree and workspace commands
+│   │   ├── TopTabs.tsx        # Tab switching logic (Code vs Graph)
+│   │   └── CopilotPanel.tsx   # Right-side AI chat interface
+│   ├── editor/
+│   │   └── MonacoWrapper.tsx  # Configured Monaco editor instance
+│   ├── flow/
+│   │   ├── FlowCanvas.tsx     # React Flow wrapper
+│   │   ├── nodes/             # Custom glassmorphism node components
+│   │   │   ├── MainNode.tsx
+│   │   │   ├── SummaryNode.tsx
+│   │   │   └── CriticNode.tsx
+│   │   └── edges/             # Custom glowing edges
+│   └── shared/
+│       └── HexagonIcon.tsx    # Reusable UI assets
+
+```
+
+## 4. State Management (Zustand Store)
+
+A single global store should manage the IDE state to prevent prop drilling.
+
+```typescript
+interface NexusStore {
+  // UI State
+  activeTab: 'code' | 'graph';
+  setActiveTab: (tab: 'code' | 'graph') => void;
+  
+  // File System State
+  activeFilePath: string | null;
+  fileContent: string;
+  setFileContent: (content: string) => void;
+  
+  // Graph State (React Flow)
+  nodes: Node[];
+  edges: Edge[];
+  onNodesChange: (changes: NodeChange[]) => void;
+  onEdgesChange: (changes: EdgeChange[]) => void;
+  
+  // Sync Logic
+  syncYamlToGraph: (yamlString: string) => void;
+  syncGraphToYaml: () => string; // Returns YAML string
+}
+
+```
+
+## 5. Bidirectional Sync Logic (YAML <-> React Flow)
+
+This is the most critical engineering challenge.
+
+### A. YAML to Graph (Parsing)
+
+Triggered when the user opens `agent_flow.yaml` or edits it in Monaco.
+
+1. Use `js-yaml.load(yamlString)`.
+2. Iterate over `parsedData.nodes`:
+* Map `type` to React Flow `nodeTypes` (e.g., `MAIN` -> `MainNode`).
+* Apply layout algorithm (e.g., `dagre`) or static predefined `x, y` positions if missing.
+* Map `model`, `instruction` to `data` payload for the custom node component.
+
+
+3. Iterate over `parsedData.edges`:
+* Map `source` and `target` to React Flow edge format.
+* Apply custom edge styling (e.g., animated glow).
+
+
+
+### B. Graph to YAML (Serialization)
+
+Triggered when the user drags a node, connects an edge, or clicks "Sync to YAML".
+
+1. Extract relevant data from Zustand `nodes` array (ignoring UI-only props like `selected`, `dragging`).
+2. Extract connections from `edges` array.
+3. Construct a clean JS Object matching the `NODE_BLOCKS.md` schema.
+4. Use `js-yaml.dump(cleanObject)` and send via `PUT /api/fs`.
+
+## 6. Monaco Editor Deep Integration
+
+* **Theme Initialization:** Hook into Monaco's `beforeMount` to define a custom theme (`NexusDark`) that matches `#0A0A0E` background and uses custom token colors for Python/YAML.
+* **Auto-Resize:** Ensure `<Editor />` is wrapped in a container with `flex-1 overflow-hidden` and uses the `AutomaticLayout` prop.
+* **Debounced Save:** Wrap the `onChange` event in a 1000ms debounce function to prevent spamming the REST API while the user types.
+
+## 7. REST API Architecture (Strict Payloads)
+
+### A. File System
+
+* **`GET /api/fs/tree`**
+* *Response:* `[{ "name": "core_logic", "type": "dir", "children": [...] }, ...]`
+
+
+* **`GET /api/fs/file?path={string}`**
+* *Response:* `{ "content": "import pandas...", "last_modified": 1715420000 }`
+
+
+* **`PUT /api/fs/file`**
+* *Payload:* `{ "path": "workflows/agent_flow.yaml", "content": "name: pipeline..." }`
+* *Response:* `200 OK`
+
+
+
+### B. Copilot & AI Execution
+
+* **`POST /api/copilot/chat`**
+* *Payload:* `{ "message": "Optimize this", "context": { "file": "main.py", "content": "..." } }`
+* *Response:* `{ "role": "model", "text": "Here is the optimized code..." }`
+
+
+* **`POST /api/workflow/execute`**
+* *Payload:* `{ "entry_node": "node_main_1" }`
+* *Response:* `{ "job_id": "job-12345" }`
+
+
+
+### C. Execution Telemetry (Polling)
+
+* **`GET /api/workflow/status?job_id=job-12345`** (Polled every 2s)
+* *Response:*
+```json
+{
+  "status": "running",
+  "active_nodes": ["node_summary_1"],
+  "logs": ["[10:00:01] MAIN finished", "[10:00:02] SUMMARY started"],
+  "telemetry": { "tokens_used": 1540 }
+}
+
+```
+
+
+
+
+
+## 8. Development Phasing for CLI Agent
+
+**Instruct the AI CLI to build the app in the exact following order:**
+
+1. **Phase 1: Foundation (Vite + Tailwind + Zustand)**
+* Scaffold the app, set up Tailwind colors (`#0A0A0E`, `#10b981`, etc.).
+* Create the base Layout (`Sidebar`, `CopilotPanel`, central area).
+* Implement the Zustand store skeleton.
+
+
+2. **Phase 2: Editor Integration**
+* Integrate `@monaco-editor/react`.
+* Implement custom theme and tab-switching logic.
+* Mock the `GET /api/fs/file` to display dummy code.
+
+
+3. **Phase 3: React Flow & Custom Nodes**
+* Build the custom node components (`node-block` CSS class from prototype).
+* Render static data in the Flow view.
+
+
+4. **Phase 4: The YAML Bridge (The core feature)**
+* Integrate `js-yaml`.
+* Write the exact mapping functions: `parseYamlToGraph` and `serializeGraphToYaml`.
+* Bind these functions to Monaco's `onChange` and React Flow's `onNodesChange`.
+
+
+5. **Phase 5: Copilot & REST API**
+* Build the Chat UI interactions.
+* Hook up `fetch` requests for actual backend logic (or mock if backend is not ready).
+* Implement the polling loop for execution status.
+
+
+
+```
+
+Сподіваюсь, цей варіант ідеально підійде для прямого копіювання у ваш проєкт. Успіхів з хакатоном!
+
+```
+```
+
+**File: `GEMINI.md`**
+```markdown
+# SYSTEM INSTRUCTION FOR CLI AGENT: NEXUS IDE FRONTEND BUILD
+
+## 1. Role & Objective
+You are an Expert Frontend Engineer and React Architect. Your objective is to build the "NEXUS IDE", a Web IDE for visual AI agent orchestration.
+You must transition a static HTML/Tailwind prototype into a production-ready React 18 application (using Vite) while strictly adhering to the provided architecture and node schemas.
+
+## 2. Context Files to Ingest
+Before writing any code, you MUST read and analyze the following files in the repository:
+1. `design.html` - Contains the exact DOM structure, Tailwind classes, glassmorphism CSS, and layout logic. Your React components MUST look exactly like this.
+2. `FROM.md` (Frontend Architecture Spec) - Defines the component tree, Zustand state management, bidirectional YAML<->Graph sync logic, and REST API payloads.
+3. `NODE_BLOKS.md` - Defines the strict schema for the nodes that need to be parsed from YAML into the React Flow graph.
+
+## 3. Technology Stack Requirements
+* **Build Tool:** Vite (React + TypeScript/JavaScript)
+* **Styling:** Tailwind CSS (extract custom styles from `design.html` into `index.css`)
+* **Dependencies to Install:** * `@monaco-editor/react` (Code Editor)
+  * `reactflow` (Node Graph)
+  * `zustand` (State Management)
+  * `js-yaml` (Data Parsing)
+  * `lucide-react` (Icons)
+  * `clsx`, `tailwind-merge` (Class manipulation)
+
+## 4. Execution Plan (Follow Strictly)
+
+### Phase 1: Initialization & Layout
+1. Initialize a Vite React project in the current directory (do not overwrite `.venv`).
+2. Install the required dependencies.
+3. Extract the custom CSS from `<style>` in `design.html` and place it in the global stylesheet.
+4. Break down `design.html` into layout components: `Sidebar`, `TopTabs`, `CopilotPanel`. Assemble them in `App.jsx`.
+
+### Phase 2: State Management (Zustand)
+1. Create `store.js` using Zustand.
+2. Implement the state exactly as defined in `FROM.md` (activeTab, activeFilePath, fileContent, nodes, edges).
+
+### Phase 3: Monaco Editor Integration
+1. Create `MonacoWrapper.jsx` to replace the static `<pre>` code block from `design.html`.
+2. Bind the editor's value to the Zustand store (`fileContent`).
+
+### Phase 4: React Flow & Custom Nodes
+1. Create custom React Flow node components (`MainNode.jsx`, `SummaryNode.jsx`, `CriticNode.jsx`).
+2. Apply the exact CSS classes and structure from the `.node-block` elements in `design.html` to these React components.
+3. Set up the `FlowCanvas.jsx` to render the nodes and edges from the Zustand store.
+
+### Phase 5: The YAML Bridge
+1. Implement the `js-yaml` parsing logic to convert the `agent_flow.yaml` schema (from `NODE_BLOKS.md`) into React Flow nodes/edges.
+2. Ensure bidirectional synchronization.
+
+## 5. Strict Constraints
+* **NO DESIGN DEVIATION:** The final React app must look 100% identical to `design.html`. Keep the `#0A0A0E` background, glassmorphism panels (`bg-white/[0.02]`), and glowing node borders.
+* **MODULARITY:** Do not dump everything into `App.jsx`. Follow the component tree defined in `FROM.md`.
+* **MOCK API FIRST:** For now, mock the REST API calls (`fetch` wrappers) returning dummy data to ensure the UI is functional.
+
+Execute Phase 1 to Phase 5 sequentially. Confirm completion of each phase.
+```
+
+**File: `NODE_BLOCKS.md`**
+```markdown
+# SYSTEM ARCHITECTURE & ORCHESTRATION
+
+## 1. Integration Pipeline (Frontend to Backend)
+This Visual Agent IDE acts as a frontend interface for complex LLM orchestration. The core synchronization pipeline operates as follows:
+* **State Generation:** The React frontend maintains the node and edge state. Upon execution or export, this visual state is stripped of UI coordinates and compiled into a strict `.yaml` or `.json` configuration file.
+* **Backend Orchestration:** The backend (Python/k3s) reads the YAML and constructs a Directed Acyclic Graph (DAG). It utilizes frameworks like LangGraph (or a high-performance core with state table synchronization) to manage the routing, memory, and execution flow between the LLM agents.
+* **Real-time Sync:** The backend streams execution statuses, token telemetry, and exception logs back to the frontend via WebSockets. This triggers UI updates like "Thinking..." animations, error highlights, or terminal logs.
+
+## 2. Universal Node Schema (Standard Pattern)
+Every node within the YAML configuration must adhere to the following universal data structure. This ensures the backend knows exactly how to configure the model, mount files, and track performance.
+
+```yaml
+- id: "unique_node_identifier"   # e.g., "node_main_1"
+  type: "NODE_CATEGORY"          # e.g., "MAIN", "SUMMARY", "ACTION_EXECUTOR"
+  
+  # 1. Model & Execution Configuration
+  model_config:
+    model: "gemini-2.5-flash"    # Target LLM or execution engine
+    temperature: 0.2             # 0.0 (strict/analytical) to 1.0 (creative)
+    mode: "sync"                 # "sync" (blocking pipeline) or "async" (parallel)
+    
+  # 2. I/O & Prompts
+  instruction: |
+    Multiline system prompt defining the node's exact role and expected output format.
+  context_files:                 # Array of attached knowledge bases or scripts
+    - "Project/FILE.py"
+    - "SKILLS/ML_skill.md"
+  
+  # 3. Telemetry & Limitations (Monitored by backend)
+  performance:
+    max_tokens_out: 4096         # Hard limit for output generation
+    tokens_used_in: 0            # (Dynamic) Updated via WebSocket during execution
+    tokens_used_out: 0           # (Dynamic) Updated via WebSocket during execution
+    execution_time_ms: 0         # (Dynamic) Latency tracking for graph optimization
+```
+## Overview
+This document defines the standard node architecture for the Visual Agent IDE. These nodes represent the building blocks of an AI agent workflow. Each node serves a specific role in the pipeline, parsing structured data (JSON/YAML) and interacting with the frontend UI.
+
+## Node Types & Specifications
+
+### 1. MAIN (Orchestrator / Brain)
+* **Description:** The primary LLM router. Receives the initial prompt, manages token distribution, and delegates tasks to other nodes. It acts as the central decision-maker.
+* **Visual Style:** Green (`#4ADE80`). Large hex or rounded rectangle. Features a "Thinking..." animated state.
+* **Inputs:** `System Prompt`, `User Query`, `Context[]`
+* **Outputs:** `Task_Delegation_JSON`, `Direct_Response`
+* **Metadata:** `Model_Selection` (e.g., Gemini 1.5, GPT-4o), `Token_Limit`, `Temperature`.
+
+### 2. SUMMARY (Reflector / Analyst)
+* **Description:** Analyzes the output and internal reasoning (Chain of Thought) of the MAIN node. It extracts key insights, compresses long outputs to save tokens, and passes this condensed state to peripheral agents.
+* **Visual Style:** Yellow (`#FACC15`). Compact node.
+* **Inputs:** `Raw_LLM_Output`, `Execution_Logs`
+* **Outputs:** `Condensed_Summary_Markdown`, `Key_Insights_Array`
+* **Metadata:** `Attention_Focus` (e.g., >attentive, >creative).
+
+### 3. ACTION_EXECUTOR (The Hands / Runner)
+* **Description:** The execution environment. This node physically runs the scripts generated by the MAIN node. It handles isolated Python execution, SQL queries, or C++ core interactions for system automation tasks.
+* **Visual Style:** Purple or Blue (`#60A5FA` / `#C084FC`). Includes a progress indicator/spinner.
+* **Inputs:** `Executable_Code_String`, `Environment_Variables`
+* **Outputs:** `STDOUT`, `STDERR`, `Execution_Status_Code`
+* **Metadata:** `Runtime_Env` (Python 3.12, SQL Engine, Bash).
+
+### 4. CONTEXT_MEMORY (The Storage / RAG)
+* **Description:** Manages state table synchronization and long-term memory. Connects the workflow to external vector databases, local `.md` skill files (e.g., `ML_skill.md`), or past conversation history.
+* **Visual Style:** Cyan (`#22D3EE`). Stacked database icon.
+* **Inputs:** `Search_Query`, `Relevance_Threshold`
+* **Outputs:** `Retrieved_Documents_Array`, `Context_String`
+* **Metadata:** `Storage_Type` (Local Files, Vector DB, Redis).
+
+### 5. CRITIC_GUARDRAIL (The Validator / Exception Checker)
+* **Description:** The logic and security gatekeeper. Placed after MAIN or ACTION nodes to catch exceptions, prevent memory leaks, validate syntax, and detect hallucinations. If it fails, it reroutes the flow back with an error payload.
+* **Visual Style:** Red (`#F87171`). Hexagon with a warning symbol.
+* **Inputs:** `Pending_Output`, `Validation_Rules`
+* **Outputs:** `Boolean_Pass`, `Error_Feedback_Loop`
+* **Metadata:** `Strictness_Level` (Low, Medium, High).
+
+### 6. HUMAN_IN_THE_LOOP (The Breakpoint)
+* **Description:** Halts the automated execution graph to request manual approval or input from the user via the frontend Chat/Agent Panel.
+* **Visual Style:** Orange (`#FB923C`). Features a pause/breakpoint icon.
+* **Inputs:** `Approval_Request_Message`, `Preview_Data`
+* **Outputs:** `User_Decision` (Approve/Reject/Modify), `Injected_User_Prompt`
+* **Metadata:** `Timeout_Duration`.
+
+### 7. DATA_PARSER (The Formatter)
+* **Description:** Cleans and structures raw LLM text into strict machine-readable formats. Uses regex or strictly typed LLM calls to ensure the output matches a specific schema before sending it to APIs or databases.
+* **Visual Style:** Gray (`#9CA3AF`). Code bracket brackets `{ }` icon.
+* **Inputs:** `Unstructured_Text`, `Target_Schema`
+* **Outputs:** `Validated_JSON`, `Validated_YAML`
+* **Metadata:** `Schema_Definition`.
+```
+
+**File: `SYSTEM.md`**
+```markdown
+# AI CI/CD Pipeline — System Architecture
+
+## Overview
+
+This is a self-hosted AI-powered CI/CD pipeline running on a hybrid Kubernetes cluster. It automatically reviews pull requests using multiple LLM models, blocks merges on critical vulnerabilities, builds Docker images, and deploys applications — all triggered by git events.
+
+---
+
+## Infrastructure
+
+### Nodes
+
+| Node | Role | Arch | Location |
+|------|------|------|----------|
+| `cicd-master` | K3s Master + Control Plane | amd64 | DigitalOcean Droplet (165.232.70.148) |
+| `armbian` | K3s Worker (Edge) | arm64 | X96 Mini TV Box (home network) |
+
+Nodes are connected via **Tailscale VPN**:
+- Master Tailscale IP: `100.87.178.35`
+- Worker Tailscale IP: `100.83.209.28`
+
+K3s uses `--flannel-iface=tailscale0` so all pod traffic routes through the encrypted VPN tunnel.
+
+---
+
+## Services
+
+### Forgejo (VCS)
+- **URL**: `http://forgejo.100.87.178.35.nip.io`
+- **Namespace**: `forgejo`
+- **Internal**: `http://forgejo-http.forgejo.svc.cluster.local:3000`
+- Self-hosted Git server (GitHub alternative)
+- Protected branches: `main` and `dev` require 1 approval, no direct push
+- Sends webhook events to `webhook-svc` on every PR and push
+
+### Kafka (Message Bus)
+- **Namespace**: `kafka`
+- **Internal**: `kafka.kafka.svc.cluster.local:9092`
+- **Mode**: KRaft (no ZooKeeper), PLAINTEXT, single node
+- **Topics**:
+  - `ai-review` — triggered on PR open/update
+  - `docker-build` — triggered on push to `main` or `dev`
+
+### Webhook Service (`webhook-svc`)
+- **Type**: FastAPI + uvicorn
+- **Internal**: `http://webhook-svc.default.svc.cluster.local:8000`
+- **Node**: amd64 (master)
+- Receives Forgejo webhook HTTP POST requests
+- Parses event type and branch, produces structured messages to Kafka
+- Logic:
+  - PR to `dev` → `ai-review` topic with `pr_type: feature_to_dev`, `emoji: 🟦`
+  - PR to `main` → `ai-review` topic with `pr_type: dev_to_main`, `emoji: 🟨`
+  - Push to `dev` or `main` → `docker-build` topic
+
+### AI Agent (`ai-agent`)
+- **Type**: Python asyncio service (runs as systemd on master host, not in K8s)
+- **Systemd unit**: `/etc/systemd/system/ai-agent.service`
+- **Venv**: `/root/cicd-project/venv`
+- **Kafka group**: `ai-agent-final-group`
+- Consumes `ai-review` topic
+- For each PR:
+  1. Fetches `.diff` from Forgejo API
+  2. Clones full repo into `/tmp/repo-{pr_number}/`, checks out PR branch
+  3. Sends diff to **4 Groq models** in parallel (async)
+  4. Sends diff + full codebase to **Gemini CLI** via subprocess (sync, in executor)
+  5. Aggregates results, checks for critical keywords
+  6. Posts formatted Markdown comment to PR via Forgejo API
+  7. Posts `REQUEST_CHANGES` or `APPROVED` review via Forgejo API
+
+#### Groq Models (Micro-Review — diff only)
+```
+meta-llama/llama-4-scout-17b-16e-instruct
+llama-3.3-70b-versatile
+openai/gpt-oss-120b
+qwen/qwen3-32b
+```
+
+#### Gemini CLI (Macro-Review — full codebase + diff)
+- Runs as: `cat prompt.txt | gemini -p "..." --skip-trust`
+- Authenticated via Google account session on host
+- Sees entire repository for architectural analysis
+
+#### Critical Vulnerability Detection
+Keywords that trigger blocking:
+```python
+["sql injection", "remote code execution", "rce", "eval(",
+ "критична вразливість", "критична помилка", "небезпечна"]
+```
+If detected → PR gets `REQUEST_CHANGES` review → merge blocked by branch protection.
+
+### Deployer (`ai-deployer`)
+- **Type**: Python service in K8s Deployment
+- **Namespace**: `default`
+- **Node**: amd64 (master)
+- **Kafka group**: `deployer-group`
+- Consumes `docker-build` topic
+- For each push to `main`/`dev`:
+  1. Clones repo
+  2. Checks for `Dockerfile` (skips if missing)
+  3. Runs `docker build` via mounted `/var/run/docker.sock`
+  4. Imports image into K3s containerd via `k3s ctr images import`
+  5. Runs `kubectl set image deployment/{app_name}` or creates new Deployment
+- Uses kubeconfig mounted as ConfigMap with Tailscale IP (`100.87.178.35:6443`)
+
+### Telegram Bot (`tg-bot`)
+- **Type**: aiogram 3 + KafkaConsumer
+- **Node**: arm64 (X96 worker) — runs on edge device at home
+- **Kafka group**: `tg-bot-final-group`
+- Consumes both `ai-review` and `docker-build` topics
+- Sends notifications to Telegram group:
+  - 🟦 New PR feature → dev
+  - 🟨 New PR dev → main
+  - 🟩 Merge to main (deploy triggered)
+  - 🟨 Merge to dev
+
+---
+
+## Event Flow
+
+```
+Developer pushes feature branch
+        │
+        ▼
+Forgejo detects push → developer opens PR (feature → dev)
+        │
+        ▼
+Forgejo sends webhook POST to webhook-svc:8000/webhook
+        │
+        ▼
+webhook-svc produces message to Kafka topic: ai-review
+        │
+        ├──────────────────────────────────┐
+        ▼                                  ▼
+ai-agent consumes                    tg-bot consumes
+        │                                  │
+        ▼                                  ▼
+Fetches diff + clones repo         Sends 🟦 to Telegram
+        │
+        ├─────────────────────┐
+        ▼                     ▼
+Groq API (4 models)    Gemini CLI (full context)
+        │                     │
+        └──────────┬──────────┘
+                   ▼
+        Aggregated review comment
+        posted to PR in Forgejo
+                   │
+                   ▼
+        Critical? → REQUEST_CHANGES (merge blocked)
+        Clean?   → APPROVED
+
+─────────── After PR is approved and merged ───────────
+
+Forgejo push event → webhook-svc → docker-build topic
+        │
+        ├──────────────────────────────────┐
+        ▼                                  ▼
+ai-deployer consumes               tg-bot sends 🟩
+        │
+        ▼
+git clone → docker build → k3s import → kubectl set image
+```
+
+---
+
+## Branch Strategy
+
+```
+main     ← production (auto-deploy on merge)
+  ↑         requires 1 approval, no direct push
+dev      ← integration branch
+  ↑         requires 1 approval, no direct push
+feature/* ← developer working branches (free push)
+```
+
+---
+
+## API Endpoints Used
+
+### Forgejo REST API (`/api/v1/`)
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/repos/{owner}/{repo}/pulls/{index}.diff` | Fetch PR diff |
+| GET | `/repos/{owner}/{repo}/pulls/{index}` | Get PR metadata + HEAD sha |
+| POST | `/repos/{owner}/{repo}/issues/{index}/comments` | Post review comment |
+| POST | `/repos/{owner}/{repo}/pulls/{index}/reviews` | Post approval/block |
+| POST | `/repos/{owner}/{repo}/branches` | Create branch |
+| POST | `/repos/{owner}/{repo}/branch_protections` | Set branch protection |
+| PATCH | `/repos/{owner}/{repo}/branch_protections/{name}` | Update protection |
+
+---
+
+## Environment Variables
+
+### ai-agent (systemd)
+```
+KAFKA_BROKER=10.43.33.220:9092
+FORGEJO_URL=http://10.43.42.42:3000
+FORGEJO_TOKEN=aecf2e83a87a84b43598a3efd7dda1469133813a
+GROQ_API_KEY=gsk_...
+```
+
+### ai-deployer (K8s)
+```
+KAFKA_BROKER=kafka.kafka.svc.cluster.local:9092
+KUBECONFIG=/root/.kube/config  (mounted ConfigMap)
+```
+
+### tg-bot (K8s, arm64 node)
+```
+KAFKA_BROKER=kafka.kafka.svc.cluster.local:9092
+BOT_TOKEN=hardcoded in bot.py (known issue — move to secret)
+CHAT_ID=hardcoded in bot.py (known issue — move to secret)
+```
+
+---
+
+## Known Issues / Tech Debt
+
+- `BOT_TOKEN` and `CHAT_ID` are hardcoded in `bot.py` — should be Kubernetes Secrets
+- Gemini CLI daily quota limits on free tier — authenticated via Google account session
+- `ai-agent` runs as systemd (not K8s) because Gemini CLI requires host session auth
+- Kafka single-node (no replication) — not production-grade
+- Bitnami Kafka image availability issues — using custom single-node manifest
+- `/etc/hosts` manually patched on master for Kubernetes DNS resolution from host
+
+---
+
+## File Structure
+
+```
+/root/cicd-project/
+├── webhook/
+│   ├── webhook.py        # FastAPI webhook receiver
+│   ├── Dockerfile
+│   └── requirements.txt
+├── agent/
+│   ├── agent.py          # AI review agent (systemd)
+│   └── agent-deploy.yaml # (legacy K8s manifest)
+├── deployer/
+│   ├── deployer.py       # Docker build + K8s deploy
+│   ├── Dockerfile
+│   ├── deployer-deploy.yaml
+│   └── kubeconfig        # K3s config with Tailscale IP
+└── venv/                 # Python venv for agent
+
+/root/tgbot/              # on armbian (X96)
+├── bot.py
+└── Dockerfile
+```
+
+---
+
+## Cluster State Commands
+
+```bash
+# All pods
+kubectl get pods -A
+
+# Logs
+kubectl logs -f deployment/webhook-deploy
+kubectl logs -f deployment/ai-deployer
+kubectl logs -f deployment/tg-bot
+journalctl -u ai-agent -f
+
+# Kafka consumer groups lag
+kubectl exec -it -n kafka deployment/kafka -- \
+  /opt/bitnami/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --list
+
+# Services
+kubectl get svc -A
+```
+
+```
+
 **File: `docker-compose.yml`**
 ```yaml
 services:
@@ -4644,163 +4450,245 @@ volumes:
 
 ```
 
-**File: `archit.md`**
-```markdown
-# Архітекурний план 
+**File: `main.py`**
+```python
+import asyncio
+import json
+import os
+import signal
+import yaml
+from dotenv import load_dotenv
+from confluent_kafka import Consumer, Producer
 
-Задача: побудувати платформу для конструювання ШІ-агентів за дпомогою ШІ-агента
+# Імпорт компонентів Vector DB
+from vector_db.memory import QdrantMemory
+from vector_db.tool_registry import ToolRegistry
 
-## Пайплайн:
+# Імпорт базових інструментів
+from tools.web_search import WebSearchTool
+from tools.file_system import FileSystemTool
+from tools.python_executor import PythonExecutorTool
+from tools.http_request import HttpTool
 
-1. Вікно чату з мейн агентом, який буде виконувати роль конструктора ШІ-агентів. Він буде приймати запити від користувача, аналізувати їх і створювати відповідні ШІ-агенти для виконання завдань.
-- Вікно повинно валідувати запит та використовувати llama promt guard для формування запиту до мейн агента.
-- (коротко): сформувати системногопрораба
+# Імпорт AI Engine компонентів
+from engine.react_loop import AgentEngine
+from engine.graph_compiler import GraphCompiler
+from engine.copilot import CopilotEngine
+from engine.dag_orchestrator import DagOrchestrator
+from engine.tool_generator import ToolGenerator
+from engine.consensus import ConsensusEngine
 
-2. За певним набором інструкцій (який треба обдумати) у нас валідується повноцінний нодовий пайплай в форматі JSON, який буде маніпулювати docker файлами, які в свою чергу будуть відповідати за конкретних ШІ агентів з своїми ключами.
-- Сам внутрішній пайплайн зJSON файлу повинен відображатись на фронтенді
+load_dotenv()
 
-3. Далі в користувача формується повноцінний пайплайн який він може налаштовувати з інтерфаейсу.
+async def main():
+    # 1. Налаштування Kafka
+    kafka_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    
+    conf_consumer = {
+        'bootstrap.servers': kafka_servers,
+        'group.id': 'nexus-unified-worker-group',
+        'auto.offset.reset': 'earliest'
+    }
+    
+    producer = Producer({'bootstrap.servers': kafka_servers})
+    consumer = Consumer(conf_consumer)
+    
+    # Підписка на всі ключові топіки (Quad Consumer Mode)
+    topics = [
+        'graph-generation-requests', 
+        'node-execution-requests', 
+        'workflow-execute-requests', 
+        'copilot-requests'
+    ]
+    consumer.subscribe(topics)
+
+    # 2. Ініціалізація інфраструктури та пам'яті
+    qdrant_host = os.getenv("QDRANT_HOST", "localhost")
+    qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
+    
+    memory = QdrantMemory(host=qdrant_host, port=qdrant_port)
+    tool_registry = ToolRegistry(host=qdrant_host, port=qdrant_port)
+    
+    # 3. Реєстрація стартового набору інструментів
+    tools_dict = {
+        "web_search": WebSearchTool(),
+        "file_system": FileSystemTool(),
+        "python_executor": PythonExecutorTool(),
+        "http_request": HttpTool()
+    }
+    for t_instance in tools_dict.values():
+        tool_registry.register_tool(t_instance)
+
+    # 4. Ініціалізація AI Engines
+    api_key = os.getenv("GROQ_API_KEY")
+    
+    compiler = GraphCompiler(api_key=api_key, tool_registry=tool_registry)
+    engine = AgentEngine(api_key=api_key, kafka_producer=producer, memory=memory, available_tools=tools_dict)
+    copilot = CopilotEngine(api_key=api_key)
+    dag_orchestrator = DagOrchestrator(agent_engine=engine, tool_registry=tool_registry)
+    tool_generator = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
+
+    print(f"🚀 NEXUS Unified Worker запущено!")
+    print(f"📡 Слухаю топіки: {', '.join(topics)}")
+
+    run = True
+    def stop(s, f): nonlocal run; run = False
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    try:
+        while run:
+            # Використовуємо асинхронний poll, щоб не блокувати event loop
+            msg = await asyncio.to_thread(consumer.poll, 1.0)
+            
+            if msg is None: continue
+            if msg.error():
+                print(f"⚠️ Kafka error: {msg.error()}")
+                continue
+
+            topic = msg.topic()
+            try:
+                payload = json.loads(msg.value().decode('utf-8'))
+            except json.JSONDecodeError:
+                print(f"❌ Помилка декодування JSON у топіку {topic}")
+                continue
+                
+            task_id = payload.get("task_id", "unknown")
+
+            # --- ГІЛКА 1: Генерація Графа (Зоопарк моделей) ---
+            if topic == 'graph-generation-requests':
+                prompt = payload.get("prompt")
+                print(f"🏗️ Створення пайплайну для задачі: {task_id}")
+                yaml_graph = await compiler.compile_graph(prompt)
+                
+                producer.produce(
+                    'graph-generated', 
+                    key=task_id, 
+                    value=json.dumps({"task_id": task_id, "yaml": yaml_graph}).encode('utf-8')
+                )
+                producer.flush()
+
+            # --- ГІЛКА 2: Ручне виконання ноди ---
+            elif topic == 'node-execution-requests':
+                prompt = payload.get("prompt")
+                node_type = payload.get("node_type", "MAIN")
+                requested_tools = payload.get("tools", [])
+                
+                # Витягуємо схеми інструментів для LLM
+                schemas = [tool_registry.get_tool_schema(t) for t in requested_tools if tool_registry.get_tool_schema(t)]
+                
+                print(f"⚙️ Виконання ноди {node_type} [{task_id}]")
+                await engine.run(task_id=task_id, prompt=prompt, node_type=node_type, tools=schemas)
+
+            # --- ГІЛКА 3: Повне виконання DAG пайплайну ---
+            elif topic == 'workflow-execute-requests':
+                yaml_content = payload.get("yaml_content")
+                if yaml_content:
+                    print(f"⚡ Запуск оркестрації графа: {task_id}")
+                    await dag_orchestrator.execute_workflow(task_id, yaml_content)
+                else:
+                    print(f"❌ Помилка: відсутній yaml_content для задачі {task_id}")
+
+            # --- ГІЛКА 4: Copilot Чат в IDE ---
+            elif topic == 'copilot-requests':
+                print(f"💬 Copilot запит для сесії: {task_id}")
+                response = await copilot.chat(
+                    message=payload.get("message", ""),
+                    active_file=payload.get("context_file", ""),
+                    file_content=payload.get("context_content", ""),
+                    history=payload.get("history", [])
+                )
+                
+                producer.produce(
+                    'copilot-responses', 
+                    key=task_id, 
+                    value=json.dumps({"task_id": task_id, "response": response}).encode('utf-8')
+                )
+                producer.flush()
+
+    except Exception as e:
+        print(f"❌ Критична помилка у воркері: {e}")
+    finally:
+        consumer.close()
+        print("👋 Воркер зупинено.")
+
+if __name__ == "__main__":
+    asyncio.run(main())
+sumer.close()
+        print("👋 Воркер зупинено.")
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
 ```
 
-**File: `architecture.md`**
+**File: `final_architecture.md`**
 ```markdown
-
-
-# 🧠 Архітектурне Summary: NEXUS AGENT
+# 🧠 Архітектурна Концепція: NEXUS AGENT (The Agent Factory)
 
 ## 1. Візія та Головна Концепція
-**NEXUS AGENT** — це автономна мультиагентна система з нодовою (графовою) архітектурою. Її головна мета — перетворити складний текстовий запит користувача на автоматизований конвеєр (pipeline), де завдання декомпозується, розподіляється між спеціалізованими AI-моделями та жорстко закодованими інструментами, а процес мислення візуалізується в реальному часі.
+Сьогодні ринок пропонує створювати ботів через ручний Drag-and-Drop. Наша концепція — **AI, що створює AI (Agent Factory)**. 
 
-**Ключова філософія (Зменшення "Фактору ШІ"):** Система використовує LLM тільки там, де потрібне "мислення". Математичні, алгоритмічні та рутинні задачі делегуються детермінованим підпрограмам (Tools) для уникнення галюцинацій та економії токенів.
-
----
-
-## 2. Анатомія Системи (Core Engine)
-
-Система працює як єдиний організм з розподіленими ролями:
-
-### 🎭 Ролі (Агенти)
-1. **Оркестратор (System Manager / MAIN):** Головний "прораб". Приймає промпт від користувача, розробляє стратегію і жорстко декомпозує задачу на граф вузлів (нод).
-2. **Критик (CRITIC / Validator):** Внутрішній контролер. Перевіряє результати інших нод на галюцинації, помилки в коді або порушення логіки. Якщо є помилка — ініціює ітеративне виправлення (Self-Correction).
-3. **Виконавці (ACTION / Tools):** Вузли, що взаємодіють з реальним світом (парсинг файлів, виконання Python-коду, SQL-запити, математичні формули).
-
-### 🧠 Пам'ять
-* **Короткострокова (Context):** Поточний стан виконання графа, передача даних між нодами (Зберігається в Redis / Zustand на клієнті).
-* **Довгострокова (Knowledge Base / RAG):** Доступ до папки `SKILLS` (як на макеті) та векторної бази даних для завантаження специфічних знань перед виконанням.
+**NEXUS AGENT** — це не просто конструктор. Це потужний "Мета-Оркестратор", який спілкується з користувачем, розуміє бізнес-задачу і **самостійно плодить, програмує та налаштовує спеціалізованих міні-агентів** усередині ізольованих пісочниць. Граф на фронтенді — це не інструмент збірки, це *візуалізатор свідомості* та інтерфейс для ітеративного покращення.
 
 ---
 
-## 3. Топологія та Життєвий Цикл (Execution Pipeline)
+## 2. Ключові Архітектурні Принципи (Execution Engine)
 
-Процес проходить у кілька стадій:
+### 📐 Принцип 1: Triangulation (Консиліум Експертів)
+Для уникнення галюцинацій та забезпечення accountability (відповідальності), критичні логічні рішення не приймаються однією моделлю. 
+Ми паралельно запускаємо запит у **"Зоопарк моделей"** на базі Groq (напр., `llama-3.3-70b-versatile`, `qwen/qwen3-32b`, `gpt-oss-120b`). Моделі "штурмують" задачу, а окремий AI-суддя формує єдиний, найбільш об'єктивний план.
 
-1. **Ingestion (Прийом):** Користувач дає запит і (опціонально) підключає файли/скіли.
-2. **Декомпозиція (Planning):** Оркестратор розбиває задачу на 3 типи завдань:
-   * *Main tasks* (аналітика, генерація).
-   * *Additional tasks* (пошук, робота з ФС).
-   * *Minor/Linear tasks* (обчислення по формулах — без ШІ, чистий код).
-3. **Побудова графа ("Зірка / Восьминіг"):**
-   * Кожна нода знає своїх "сусідів" і доступні інструменти.
-   * Зв'язки (Edges) підсвічуються/утворюються лише тоді, коли дані реально передаються від однієї ноди до іншої.
-4. **Execution Loop (Ітеративне виконання):** Запуск алгоритму. У разі невдачі — повернення на крок назад.
-5. **Synthesis (Фінал):** Формування кінцевого результату у фінальній ноді (напр., `SUMMARY`).
+### 🗜 Принцип 2: Context Compression ("Не засирай контекст")
+Агенти не тягнуть за собою всю історію виконання (напр., 100 викликів curl чи довгі логи). Робочий цикл кожної групи міні-агентів жорстко регламентований:
+1. **Завдання** (що зробити).
+2. **Консиліум / Дія** (виконання Tool Call).
+3. **Верифікація** (окремий агент перевіряє результат на помилки).
+4. **Summary** (Підсумок кроку).
+У наступну ітерацію передається *тільки* короткий Summary та нове завдання. Це економить токени і утримує фокус LLM.
 
----
-
-## 4. Інтерфейс Користувача (Дзеркало Свідомості)
-
-Візуальна частина (React Flow) створена для розуміння процесу, а не його ускладнення.
-
-* **Workspace (Ліва панель):** Доступ до файлової системи агента (`.venv`, `Project`, `tools`, `SKILLS`).
-* **Node Canvas (Центр):** Візуалізація мультимодельного графа. Як видно на макеті, кожна нода може використовувати *різні моделі* для оптимізації (напр., GPT-4o для складного менеджменту скілів, Gemini 3.5 для основного мислення, Qwen 3.6 для легкої сумаризації).
-* **UI у стилі Claude (Chain of Thought):** Щоб не перевантажувати екран логами, процес виклику інструментів (читання 100 файлів, запити до БД) прихований. Користувач бачить лише статус ноди, але по кліку на неї або на зв'язок (Edge) може розгорнути детальну історію "як вона думала".
+### 🛡 Принцип 3: Dynamic Sandboxing (Пісочниці)
+Створений міні-агент виконується в окремому середовищі. Мета-Оркестратор не просто дає йому базові тулзи (веб-пошук), він **пише для нього кастомні інструменти** (Python-скрипти) під конкретну задачу і наділяє їх специфічними Guardrails (напр., `llama-prompt-guard-2-86m`).
 
 ---
 
-## 5. Технічний Стек (Hackathon Stack)
+## 3. UI/UX: Граф як "Дзеркало Свідомості"
 
-### ⚙️ Backend & Engine
-* **Мова:** Python 3.13 (асинхронність для паралельного виконання нод).
-* **Фреймворк:** FastAPI (для зв'язку між UI та Engine).
-* **Брокер:** Kafka / RabbitMQ (для асинхронного керування чергами задач між нодами).
-* **LLM Integration:** LangChain або LlamaIndex (для оркестрації тулзів та RAG).
-
-### 🎨 Frontend
-* **Фреймворк:** React + TypeScript.
-* **Візуалізація:** React Flow (для нодової системи).
-* **Стилізація:** Tailwind CSS + Glassmorphism (для преміального вигляду).
-* **State Management:** Zustand.
-
-### 🛡 Інфраструктура та Безпека (Guardrails)
-* **Sandboxing:** Агенти та згенерований ними код виконуються виключно всередині **Docker Compose** контейнерів.
-* **Обмеження:** Жорсткі ліміти на токени та валідація шляхів (Path Validation), щоб агент не вийшов за межі своєї директорії.
-* **Human-in-the-loop:** Вузли типу `BREAKPOINT`, де агент зупиняється і чекає підтвердження (Approve) від людини перед виконанням критичної дії.
+Граф (Node Canvas) будується **після або під час** виконання, а не до нього.
+Мета-Оркестратор класифікує сотні мікро-дій міні-агента у логічні блоки (Ноди / Шини даних).
+* *Приклад:* Якщо агент 50 разів звернувся до API магазину, користувач бачить одну ноду "Збір даних продажів".
+* Клікнувши на ноду, користувач бачить розгорнутий лог дій.
+* **Міні-Оркестратор (Чат):** Якщо користувача щось не влаштовує, він пише в чат. Чат аналізує фідбек: якщо це дрібниця (змінити тон тексту) — він править системний промпт сам. Якщо проблема глобальна (змінити джерело даних) — він повертає задачу Мета-Оркестратору на повну ітерацію переробки.
 
 ---
 
-## 🚀 Roadmap для Хакатону (План дій)
+## 4. Життєвий Цикл Створення Агента (Стратегія Demo & Release)
 
-1. **MVP Engine (Backend):** Написати парсер, який приймає захардкоджений JSON/YAML графа і вміє послідовно виконати 2-3 ноди (зв'язати LLM + просту Python-функцію).
-2. **UI Foundation (Frontend):** Підняти React Flow, зробити красиві кастомні ноди з вибором моделі та відображенням статусу (`Thinking...`).
-3. **Orchestrator Prompting:** Написати системний промпт для "Головного прораба", який зможе конвертувати текстовий запит у JSON структуру для React Flow.
-4. **Docker Integration:** Налаштувати динамічне пакування виконаного пайплайну в ізольований Docker контейнер.
-5. **Полірування:** Додати розкривне меню "Chain of Thought" (як у Claude) для демо суддям. 
+Щоб продемонструвати можливості платформи (Deploy Anywhere), процес розробки розбито на ітерації. Саме так система буде презентована на фінальному пітчі:
+
+### 🟢 Stage 1: ALPHA (За 60 секунд)
+* **Дія:** Користувач (через чат) вставляє сире ТЗ. Мета-Оркестратор задає 1-2 уточнюючих питання і миттєво генерує "Альфа-агента".
+* **Суть:** Агент збирається з базових наявних скілів. 
+* **Результат:** Користувач отримує віджет/API для Assisted-тестування. Він бачить, що агент працює, але логіка ще поверхнева.
+
+### 🟡 Stage 2: BETA (Custom Engineering)
+* **Дія:** Користувач дає фідбек: "Зроби аналіз глибшим, напиши парсер для конкретного сайту". 
+* **Суть:** Мета-Оркестратор розуміє, що стандартних скілів не вистачає. Він **фізично генерує новий Python-код (Custom Tool)**, компілює його і впроваджує в ізольовану пам'ять Бета-агента.
+* **Результат:** Агент отримує "адаптовані скіли", яких не було в системі 5 хвилин тому.
+
+### 🚀 Stage 3: FINAL RELEASE (Deploy Anywhere)
+* **Дія:** Після ітерацій верифікації (коли "Консиліум" і користувач задоволені), Мета-Оркестратор фіксує стан.
+* **Суть:** Воркфлоу пакується у фінальний JSON/YAML маніфест. Надається стабільний REST API ключ або JS-віджет (iframe).
+* **Результат:** Створений Агент працює на зовнішньому сайті (напр., в іншому вікні браузера), повністю незалежно від нашої IDE.
 
 ---
-*Якщо потрібно допомогти з написанням системних промптів для Оркестратора або структурою JSON для React Flow — дайте знати!*
-```
 
-**File: `dialogue-droch.md`**
-```markdown
-Дякую за уточнення! Це дійсно фундаментальний момент, який змінює всю логіку системи. Я переписав цей блок, щоб чітко підкреслити перехід від старої концепції до нової (роботи із "зоопарком"). 
-
-Ось оновлений та виправлений скрипт, де цей прорив винесено на передній план.
-
-***
-
-### Скрипт діалогу: Архітектура "Ultimate агента для агентів" (Оновлено)
-
-**ЧАСТИНА 1: Еволюція ідеї — від Старої моделі до Нової (КЛЮЧОВИЙ МОМЕНТ)**
-*   **Спікер 1:** План такий: зробити "ultimate агента для агентів". Як це має працювати?
-*   **Спікер 2:** Спочатку ми думали (*Стара модель*), що користувач дає промпт, він потрапляє до одного Головного Оркестратора, і той сам розбиває задачу на кроки та будує граф. Але це поганий підхід, бо ми повністю залежимо від логіки однієї моделі.
-*   **Спікер 1:** Саме так! Тому ми переходимо до *Нової моделі*. Коли користувач вводить промпт, він передається **не одній моделі, а одразу всьому "зоопарку моделей"** (наприклад, трьом чи більше різним LLM). 
-*   **Спікер 2:** Тобто ми робимо "консиліум". Кожна модель із зоопарку паралельно "думає", як вирішити цю задачу, пропонує свій план дій, свої логічні кроки. Це прибирає упередженість (bias) однієї моделі і зменшує шанс галюцинацій.
-*   **Спікер 1:** І тільки після цього їхні відповіді передаються у великий Оркестратор, який аналізує весь цей згенерований потік думок і збирає з нього **один фінальний граф**.
-
-**ЧАСТИНА 2: Взаємодія з користувачем (UI/UX) та Граф**
-*   **Спікер 2:** Що в цей час бачить користувач? 
-*   **Спікер 1:** Він бачить екран завантаження (loading), поки моделі "думають", а Оркестратор збирає їхні ідеї. Після цього система видає йому готовий граф (пайплайн) виконання, розбитий на ноди (основні та другорядні).
-*   **Спікер 2:** Ми даємо користувачу можливість відредагувати цей граф. Тобто він може сказати: "Отут модель не потрібна, тут треба інша". Він бачить, як система збирається вирішувати його задачу, може видалити зайве або додати нове. І тільки потім натискає "Старт".
-
-**ЧАСТИНА 3: Надання інструментів (Tools/Skills)**
-*   **Спікер 2:** Звідки самі ноди (агенти) беруть інструменти для роботи (пошук, парсинг тощо)?
-*   **Спікер 1:** У нас є векторна база даних з описами всіх доступних скілів (інструментів). Оркестратор на етапі створення графа розуміє, що треба робити конкретній ноді, знаходить у базі потрібні інструменти і "прикріплює" їх до неї. Агенти не мають зайвих прав — вони отримують лише те, що їм треба для виконання конкретного шматка роботи.
-
-**ЧАСТИНА 4: Виконання та Інфраструктура (Kafka, Docker, Розпаралелювання)**
-*   **Спікер 2:** Як вони між собою спілкуються під час виконання?
-*   **Спікер 1:** Через Kafka та Docker. Кожна нода виконується ізольовано. Завдяки тому, що це граф, ми можемо круто **розпаралелити процеси**. Якщо для задачі потрібно зібрати дані з двох різних джерел, ми не робимо це послідовно. Ми піднімаємо кілька інстансів паралельно, вони одночасно працюють, а їхні результати (JSON-файли) зводяться в одну наступну ноду для аналізу.
-
-**ЧАСТИНА 5: Обробка помилок (Відмовостійкість та Міні-оркестратор)**
-*   **Спікер 2:** Що робити, якщо нода падає або галюцинує під час виконання? Граф же зламається.
-*   **Спікер 1:** Ми робимо ітеративний підхід. Всередині кожної ноди є свій "міні-оркестратор" (машина станів, як Git). Якщо нода видає помилку, вона не "кладе" всю систему. Міні-оркестратор коригує промпт або код і намагається виконати дію ще раз.
-*   **Спікер 2:** А якщо він не справляється після кількох ітерацій?
-*   **Спікер 1:** Тоді помилка передається наверх — до Головного Оркестратора. Він розуміє, що цей шлях зайшов у глухий кут, переписує логіку самого графа і пробує вирішити проблему інакше.
-
-**ЧАСТИНА 6: Фінальний результат (Генерація Віджета)**
-*   **Спікер 2:** Що отримує юзер у кінці? 
-*   **Спікер 1:** На виході має бути згенерований віджет (UI-елемент). Остання, аналітична нода, бере всі зібрані дані і створює інтерфейс. Якщо це був аналіз продажів — це дашборд. Якщо пошук товарів — це таблиця чи чат-інтерфейс. Користувач отримує не просто полотно тексту, а інтерактивний результат.
-
-***
-
-### 🔥 ОНОВЛЕНЕ РЕЗЮМЕ АРХІТЕКТУРИ (Крок за кроком):
-
-1. **Input:** Користувач вводить промпт.
-2. **"Консиліум моделей" (Зоопарк):** Промпт паралельно йде до кількох різних моделей. Вони незалежно одна від одної "штурмують" задачу і пропонують свої шляхи вирішення.
-3. **Головний Оркестратор (Синтез):** Збирає думки зоопарку моделей, аналізує їх, витягує необхідні інструменти з Vector DB та формує фінальний, оптимізований Граф.
-4. **User Validation (No-Code редактор):** Користувач візуально перевіряє Граф, може редагувати ноди/моделі/зв'язки, і дає дозвіл на запуск.
-5. **Execution (Kafka/Docker):** Агенти виконуються паралельно в ізольованих контейнерах, обмінюючись даними через черги повідомлень.
-6. **Self-Healing (Відмовостійкість):** Локальні помилки виправляються міні-оркестраторами всередині нод. Критичні помилки змушують Головний Оркестратор перебудувати граф.
-7. **Output:** Остання нода генерує динамічний UI-віджет для зручної взаємодії користувача з результатом.
+## 5. Технічна Реалізація (Under the Hood)
+* **Шина Даних:** `Kafka` (KRaft mode) для маршрутизації подій між Оркестратором, Міні-агентами та UI.
+* **Векторна База:** `Qdrant` для збереження контексту (Context Compression) та семантичного пошуку згенерованих інструментів.
+* **Пайплайн Виконання:** Python (Async) з використанням нативного Tool Calling від Groq.
+* **UI:** React Flow (для графа) + Monaco Editor + Zustand.
+* **Деплой:** K3s (Kubernetes) для ізоляції згенерованих контейнерів-воркерів (або логічна ізоляція в єдиному pre-warmed контейнері для швидкості демо).11
 ```
 
 **File: `tools/base_tool.py`**
@@ -4956,63 +4844,6 @@ class FileSystemTool(BaseTool):
 
 ```
 
-**File: `tools/python_executor.py`**
-```python
-import subprocess
-import sys
-from tools.base_tool import BaseTool
-from typing import Any
-
-class PythonExecutorTool(BaseTool):
-    """
-    Інструмент для виконання коду Python у фоновому процесі.
-    """
-    def __init__(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "Повний код Python для виконання"
-                }
-            },
-            "required": ["code"]
-        }
-        super().__init__(
-            name="python_executor",
-            description="Виконує код Python та повертає STDOUT/STDERR. Має таймаут 10 секунд.",
-            parameters_schema=schema
-        )
-
-    async def execute(self, code: str) -> str:
-        try:
-            # Виконання коду через subprocess для ізоляції
-            process = subprocess.Popen(
-                [sys.executable, "-c", code],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            
-            try:
-                stdout, stderr = process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return "Помилка: Перевищено таймаут виконання (10 секунд)."
-                
-            result = ""
-            if stdout:
-                result += f"STDOUT:\n{stdout}\n"
-            if stderr:
-                result += f"STDERR:\n{stderr}"
-                
-            return result or "Код виконано успішно (вихід порожній)."
-            
-        except Exception as e:
-            return f"Критична помилка виконання: {str(e)}"
-
-```
-
 **File: `tools/http_request.py`**
 ```python
 import urllib.request
@@ -5088,6 +4919,63 @@ class HttpTool(BaseTool):
             return f"Помилка з'єднання: {e.reason}"
         except Exception as e:
             return f"Непередбачена помилка під час HTTP-запиту: {str(e)}"
+
+```
+
+**File: `tools/python_executor.py`**
+```python
+import subprocess
+import sys
+from tools.base_tool import BaseTool
+from typing import Any
+
+class PythonExecutorTool(BaseTool):
+    """
+    Інструмент для виконання коду Python у фоновому процесі.
+    """
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Повний код Python для виконання"
+                }
+            },
+            "required": ["code"]
+        }
+        super().__init__(
+            name="python_executor",
+            description="Виконує код Python та повертає STDOUT/STDERR. Має таймаут 10 секунд.",
+            parameters_schema=schema
+        )
+
+    async def execute(self, code: str) -> str:
+        try:
+            # Виконання коду через subprocess для ізоляції
+            process = subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+            
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                return "Помилка: Перевищено таймаут виконання (10 секунд)."
+                
+            result = ""
+            if stdout:
+                result += f"STDOUT:\n{stdout}\n"
+            if stderr:
+                result += f"STDERR:\n{stderr}"
+                
+            return result or "Код виконано успішно (вихід порожній)."
+            
+        except Exception as e:
+            return f"Критична помилка виконання: {str(e)}"
 
 ```
 
@@ -5303,6 +5191,319 @@ class ToolRegistry:
 
 ```
 
+**File: `engine/dag_orchestrator.py`**
+```python
+import yaml
+from engine.react_loop import AgentEngine
+from vector_db.tool_registry import ToolRegistry
+
+class DagOrchestrator:
+    """
+    Оркестратор для парсингу та виконання YAML пайплайнів (графів).
+    Використовує топологічне сортування для визначення порядку виконання.
+    """
+    def __init__(self, agent_engine: AgentEngine, tool_registry: ToolRegistry):
+        self.engine = agent_engine
+        self.tool_registry = tool_registry
+
+    def _topological_sort(self, nodes: list, edges: list) -> list:
+        """
+        Виконує топологічне сортування графа для визначення порядку виконання нод.
+        Повертає список ID нод у правильному порядку.
+        """
+        in_degree = {node['id']: 0 for node in nodes}
+        graph = {node['id']: [] for node in nodes}
+        
+        for edge in edges:
+            src = edge.get('source')
+            tgt = edge.get('target')
+            if src in graph and tgt in in_degree:
+                graph[src].append(tgt)
+                in_degree[tgt] += 1
+                
+        # Знаходимо ноди без вхідних ребер (стартові)
+        queue = [n_id for n_id, deg in in_degree.items() if deg == 0]
+        sorted_nodes = []
+        
+        while queue:
+            current = queue.pop(0)
+            sorted_nodes.append(current)
+            
+            for neighbor in graph[current]:
+                in_degree[neighbor] -= 1
+                if in_degree[neighbor] == 0:
+                    queue.append(neighbor)
+                    
+        if len(sorted_nodes) != len(nodes):
+            raise ValueError("Граф містить цикли або некоректні зв'язки. Топологічне сортування неможливе.")
+            
+        return sorted_nodes
+
+    async def execute_workflow(self, task_id: str, yaml_content: str):
+        """
+        Головний метод: парсить YAML і виконує ноди одна за одною.
+        """
+        try:
+            print(f"🔄 Починаю розбір графа для задачі {task_id}...")
+            # 1. Парсинг YAML
+            workflow = yaml.safe_load(yaml_content)
+            if not workflow or not isinstance(workflow, dict):
+                raise ValueError("Некоректний YAML формат.")
+                
+            nodes = workflow.get('nodes', [])
+            edges = workflow.get('edges', [])
+            
+            if not nodes:
+                print(f"⚠️ Граф порожній.")
+                return
+                
+            # Словник для швидкого доступу до даних ноди
+            nodes_dict = {n['id']: n for n in nodes}
+            
+            # 2. Визначення порядку виконання
+            execution_order = self._topological_sort(nodes, edges)
+            print(f"📋 Порядок виконання графа: {' -> '.join(execution_order)}")
+            
+            # 3. Виконання кожної ноди по черзі
+            for node_id in execution_order:
+                node_data = nodes_dict[node_id]
+                node_type = node_data.get('type', 'MAIN')
+                instruction = node_data.get('instruction', '')
+                tool_names = node_data.get('tools', [])
+                
+                print(f"▶️ Запуск ноди {node_id} (Тип: {node_type})")
+                
+                # Витягуємо схеми інструментів
+                schemas_list = []
+                for t_name in tool_names:
+                    schema = self.tool_registry.get_tool_schema(t_name)
+                    if schema:
+                        schemas_list.append(schema)
+                    else:
+                        print(f"⚠️ Схему для інструмента '{t_name}' не знайдено.")
+
+                # Виконуємо ReAct цикл для цієї ноди
+                result = await self.engine.run(
+                    task_id=task_id,
+                    prompt=instruction,
+                    node_type=node_type,
+                    tools=schemas_list
+                )
+                
+                # Перевірка на помилки (наприклад, CRITIC завалив валідацію або внутрішня помилка)
+                if result and (result.startswith("Error") or "LIMIT REACHED" in result.upper()):
+                    print(f"❌ Зупинка графа: Нода {node_id} завершилась з помилкою.")
+                    # Відправляємо сигнал в Kafka про фейл пайплайну
+                    self.engine._send_to_kafka(task_id, "workflow_failed", f"Пайплайн зупинено на ноді {node_id}. Причина: {result}", status="failed")
+                    return
+                    
+            print(f"✅ Виконання графа для задачі {task_id} успішно завершено.")
+            self.engine._send_to_kafka(task_id, "workflow_completed", "Всі ноди виконані успішно.", status="completed")
+            
+        except yaml.YAMLError as ye:
+            print(f"❌ Помилка парсингу YAML: {ye}")
+            self.engine._send_to_kafka(task_id, "error", f"YAML Parser Error: {ye}", status="failed")
+        except Exception as e:
+            print(f"❌ Критична помилка оркестрації графа: {e}")
+            self.engine._send_to_kafka(task_id, "error", f"Orchestrator Error: {e}", status="failed")
+
+```
+
+**File: `engine/copilot.py`**
+```python
+import json
+from groq import AsyncGroq
+from typing import List, Dict, Any
+from engine.tool_generator import ToolGenerator
+
+class CopilotEngine:
+    """
+    Розумний AI-асистент для панелі IDE.
+    Працює як маршрутизатор: може підказувати код, або автоматично 
+    делегувати запит до ToolGenerator для створення нових інструментів.
+    """
+    def __init__(self, api_key: str, tool_generator: ToolGenerator):
+        self.client = AsyncGroq(api_key=api_key)
+        self.tool_generator = tool_generator
+        self.model = "llama-3.3-70b-versatile"
+        self.system_prompt = (
+            "Ти NEXUS COPILOT - AI-асистент всередині IDE для створення мультиагентних графів. "
+            "Допомагай користувачу писати Python код та конфігурувати YAML пайплайни. "
+            "Завжди відповідай українською мовою. Будь лаконічним і технічно точним."
+        )
+
+    async def _check_intent(self, message: str) -> dict:
+        """
+        Прихований виклик LLM для класифікації наміру користувача.
+        Визначає, чи хоче користувач створити новий інструмент.
+        """
+        intent_prompt = f"""
+Чи просить користувач створити новий інструмент (скіл, функцію)? 
+Відповідай строго у форматі JSON без жодних додаткових слів:
+{{"is_tool_request": true/false, "tool_name": "вгадай_назву_на_англійській_з_нижнім_підкресленням", "task_description": "опис того що треба зробити"}}
+
+Повідомлення користувача: {message}
+"""
+        try:
+            response = await self.client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[{"role": "user", "content": intent_prompt}],
+                temperature=0.0,
+                response_format={"type": "json_object"} # Гарантує валідний JSON від Groq
+            )
+            
+            content = response.choices[0].message.content.strip()
+            return json.loads(content)
+        except Exception as e:
+            print(f"⚠️ Помилка аналізу наміру Copilot: {e}")
+            return {"is_tool_request": False}
+
+    async def chat(self, message: str, active_file: str, file_content: str, history: List[Dict[str, str]]) -> str:
+        """
+        Обробляє повідомлення користувача.
+        """
+        # 1. Прихована перевірка наміру
+        intent_data = await self._check_intent(message)
+        
+        # 2. Якщо користувач просить створити інструмент -> Делегуємо генератору
+        if intent_data.get("is_tool_request"):
+            tool_name = intent_data.get("tool_name", "custom_tool")
+            task_description = intent_data.get("task_description", message)
+            
+            print(f"🛠️ Copilot розпізнав запит на створення інструмента: {tool_name}")
+            
+            # Викликаємо генератор
+            result = await self.tool_generator.generate_and_register_tool(tool_name, task_description)
+            return f"🛠️ **Створення інструмента:** `{tool_name}`\n\n{result}"
+        
+        # 3. Якщо це звичайне питання -> Працюємо як чат
+        try:
+            messages = [{"role": "system", "content": self.system_prompt}]
+            
+            if active_file:
+                context = f"Поточний відкритий файл: {active_file}\nВміст файлу:\n```\n{file_content}\n```"
+                messages.append({"role": "system", "content": context})
+            
+            for msg in history:
+                role = "assistant" if msg.get("role") == "model" else msg.get("role", "user")
+                text = msg.get("text") or msg.get("content", "")
+                messages.append({"role": role, "content": text})
+                
+            messages.append({"role": "user", "content": message})
+            
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=0.3
+            )
+            
+            return response.choices[0].message.content
+            
+        except Exception as e:
+            return f"❌ Помилка Copilot: {str(e)}"
+
+```
+
+**File: `engine/graph_compiler.py`**
+```python
+import asyncio
+import json
+import yaml
+from typing import List, Dict, Any
+from groq import AsyncGroq
+from vector_db.tool_registry import ToolRegistry
+
+class GraphCompiler:
+    """
+    Генератор Графа виконання (Graph Compiler). 
+    Реалізує концепцію 'Зоопарк моделей' для синтезу оптимального плану.
+    """
+    def __init__(self, api_key: str, tool_registry: ToolRegistry):
+        self.client = AsyncGroq(api_key=api_key)
+        self.tool_registry = tool_registry
+        # Моделі для зоопарку
+        self.zoo_models = [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "mixtral-8x7b-32768"
+        ]
+        self.orchestrator_model = "llama-3.3-70b-versatile"
+
+    async def _get_model_plan(self, model: str, user_prompt: str) -> str:
+        """Отримує покроковий план від конкретної моделі."""
+        try:
+            response = await self.client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "Ти архітектор ШІ-систем. Запропонуй покроковий план вирішення задачі."},
+                    {"role": "user", "content": f"Задача: {user_prompt}"}
+                ],
+                max_tokens=1000
+            )
+            return f"--- План від {model} ---\n{response.choices[0].message.content}"
+        except Exception as e:
+            return f"Помилка моделі {model}: {str(e)}"
+
+    async def compile_graph(self, user_prompt: str) -> str:
+        """
+        Головний метод: Зоопарк -> Синтез -> YAML
+        """
+        print(f"🏗️ Починаю компіляцію графа для: {user_prompt[:50]}...")
+
+        # Крок 1: Паралельний запуск Зоопарку моделей
+        tasks = [self._get_model_plan(model, user_prompt) for model in self.zoo_models]
+        plans = await asyncio.gather(*tasks)
+        combined_plans = "\n\n".join(plans)
+
+        # Крок 2: Пошук інструментів у реєстрі
+        relevant_tools = self.tool_registry.find_tools_for_task(user_prompt)
+        tools_description = "\n".join([f"- {t['name']}: {t['description']}" for t in relevant_tools])
+
+        # Крок 3: Синтез фінального YAML Головним Оркестратором
+        synthesis_prompt = f"""
+Проаналізуй 3 плани від різних моделей та доступні інструменти. 
+Створи оптимальний граф виконання у форматі YAML.
+
+Доступні інструменти:
+{tools_description}
+
+Плани моделей:
+{combined_plans}
+
+ВИМОГИ ДО YAML:
+1. Використовуй строго вузли типів: MAIN, SUMMARY, ACTION_EXECUTOR, CRITIC.
+2. Кожен вузол має містити: id, type, instruction, tools (список назв).
+3. Структура:
+   name: pipeline_name
+   nodes:
+     - id: node_1
+       type: ACTION_EXECUTOR
+       instruction: "що зробити"
+       tools: ["назва_інструменту"]
+   edges:
+     - source: node_1
+       target: node_2
+
+Поверни ТІЛЬКИ чистий YAML.
+"""
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.orchestrator_model,
+                messages=[
+                    {"role": "system", "content": "Ти Головний Оркестратор. Твоя єдина задача - генерувати валідний YAML граф."},
+                    {"role": "user", "content": synthesis_prompt}
+                ],
+                temperature=0.1
+            )
+            yaml_content = response.choices[0].message.content
+            # Очищення від markdown-тегів, якщо вони є
+            yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
+            return yaml_content
+        except Exception as e:
+            return f"Error during synthesis: {str(e)}"
+
+```
+
 **File: `engine/react_loop.py`**
 ```python
 import json
@@ -5420,103 +5621,169 @@ class AgentEngine:
 
 ```
 
-**File: `engine/graph_compiler.py`**
+**File: `engine/tool_generator.py`**
 ```python
-import asyncio
+import os
+import importlib.util
+import sys
 import json
-import yaml
-from typing import List, Dict, Any
 from groq import AsyncGroq
 from vector_db.tool_registry import ToolRegistry
+from tools.base_tool import BaseTool
+from typing import Any
 
-class GraphCompiler:
+class ToolGenerator:
     """
-    Генератор Графа виконання (Graph Compiler). 
-    Реалізує концепцію 'Зоопарк моделей' для синтезу оптимального плану.
+    Генератор нових скілів (інструментів) на льоту.
+    Використовує LLM для написання коду та динамічно реєструє його в системі.
     """
     def __init__(self, api_key: str, tool_registry: ToolRegistry):
         self.client = AsyncGroq(api_key=api_key)
         self.tool_registry = tool_registry
-        # Моделі для зоопарку
-        self.zoo_models = [
+        self.custom_tools_dir = os.path.abspath("./workspace/custom_tools")
+        
+        if not os.path.exists(self.custom_tools_dir):
+            os.makedirs(self.custom_tools_dir)
+            # Додаємо в sys.path для коректного імпорту
+            if self.custom_tools_dir not in sys.path:
+                sys.path.append(self.custom_tools_dir)
+
+    async def generate_and_register_tool(self, tool_name: str, task_description: str) -> str:
+        """
+        Генерує код інструмента через LLM, зберігає його та реєструє в реєстрі.
+        """
+        print(f"🤖 Генерація нового інструмента: {tool_name} для задачі: {task_description}")
+        
+        prompt = f"""
+Напиши Python-код для нового інструменту (наслідує BaseTool з tools.base_tool). 
+Інструмент має називатись {tool_name} і вирішувати задачу: {task_description}.
+
+ВИМОГИ:
+1. Використовуй строго: from tools.base_tool import BaseTool
+2. Реалізуй async def execute(self, **kwargs).
+3. Поверни ТІЛЬКИ чистий Python-код. Жодних пояснень, жодних ```python та markdown-тегів.
+4. Весь код має бути в одному файлі.
+5. Клас має називатись {tool_name} (з великої літери, CamelCase).
+"""
+        try:
+            # 1. Запит до LLM
+            response = await self.client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1
+            )
+            
+            code = response.choices[0].message.content.strip()
+            # Очищення від можливих markdown тегів (якщо LLM їх все ж додала)
+            code = code.replace("```python", "").replace("```", "").strip()
+
+            # 2. Збереження у файл
+            file_path = os.path.join(self.custom_tools_dir, f"{tool_name.lower()}.py")
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(code)
+            
+            print(f"💾 Код збережено у {file_path}")
+
+            # 3. Динамічне завантаження модуля
+            spec = importlib.util.spec_from_file_location(tool_name, file_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+            # 4. Пошук класу та реєстрація
+            # Шукаємо клас, який є підкласом BaseTool (але не сам BaseTool)
+            tool_class = None
+            for attr_name in dir(module):
+                attr = getattr(module, attr_name)
+                if (isinstance(attr, type) and 
+                    issubclass(attr, BaseTool) and 
+                    attr is not BaseTool):
+                    tool_class = attr
+                    break
+            
+            if not tool_class:
+                return f"❌ Помилка: У згенерованому коді не знайдено класу, що наслідує BaseTool."
+
+            # Створюємо інстанс та реєструємо
+            tool_instance = tool_class()
+            self.tool_registry.register_tool(tool_instance)
+            
+            return f"✅ Інструмент {tool_name} успішно згенеровано, завантажено та зареєстровано!"
+
+        except Exception as e:
+            error_msg = f"❌ Критична помилка генерації інструмента {tool_name}: {str(e)}"
+            print(error_msg)
+            return error_msg
+
+```
+
+**File: `engine/consensus.py`**
+```python
+import asyncio
+from groq import AsyncGroq
+
+class ConsensusEngine:
+    """
+    Рушій Консиліуму (Triangulation Engine).
+    Захищає від галюцинацій шляхом паралельного опитування кількох моделей та синтезу найкращої відповіді Суддею.
+    """
+    def __init__(self, api_key: str):
+        self.client = AsyncGroq(api_key=api_key)
+        self.expert_models = [
             "llama-3.3-70b-versatile",
             "llama-3.1-8b-instant",
             "mixtral-8x7b-32768"
         ]
-        self.orchestrator_model = "llama-3.3-70b-versatile"
+        self.judge_model = "llama-3.3-70b-versatile"
 
-    async def _get_model_plan(self, model: str, user_prompt: str) -> str:
-        """Отримує покроковий план від конкретної моделі."""
+    async def _ask_expert(self, model: str, task_prompt: str) -> str:
+        """Опитує конкретного експерта."""
         try:
             response = await self.client.chat.completions.create(
                 model=model,
                 messages=[
-                    {"role": "system", "content": "Ти архітектор ШІ-систем. Запропонуй покроковий план вирішення задачі."},
-                    {"role": "user", "content": f"Задача: {user_prompt}"}
+                    {"role": "system", "content": "Ти експерт. Виріши задачу максимально точно."},
+                    {"role": "user", "content": task_prompt}
                 ],
-                max_tokens=1000
+                temperature=0.4
             )
-            return f"--- План від {model} ---\n{response.choices[0].message.content}"
+            return f"--- Відповідь від {model} ---\n{response.choices[0].message.content}"
         except Exception as e:
-            return f"Помилка моделі {model}: {str(e)}"
+            return f"--- Відповідь від {model} (Помилка) ---\n{str(e)}"
 
-    async def compile_graph(self, user_prompt: str) -> str:
+    async def get_consensus(self, task_prompt: str) -> str:
         """
-        Головний метод: Зоопарк -> Синтез -> YAML
+        Робить паралельно 3 запити, отримує різні варіанти,
+        потім Суддя синтезує єдиний ідеальний результат.
         """
-        print(f"🏗️ Починаю компіляцію графа для: {user_prompt[:50]}...")
+        print(f"⚖️ Запуск Консиліуму для задачі: {task_prompt[:50]}...")
+        
+        # 1. Паралельне опитування експертів
+        tasks = [self._ask_expert(model, task_prompt) for model in self.expert_models]
+        expert_responses = await asyncio.gather(*tasks)
+        combined_responses = "\n\n".join(expert_responses)
 
-        # Крок 1: Паралельний запуск Зоопарку моделей
-        tasks = [self._get_model_plan(model, user_prompt) for model in self.zoo_models]
-        plans = await asyncio.gather(*tasks)
-        combined_plans = "\n\n".join(plans)
+        # 2. Синтез Суддею
+        judge_prompt = f"""
+Ось 3 варіанти вирішення задачі від різних експертів. 
+Проаналізуй їх, знайди помилки, об'єднай найкращі ідеї і видай один ідеальний фінальний результат.
 
-        # Крок 2: Пошук інструментів у реєстрі
-        relevant_tools = self.tool_registry.find_tools_for_task(user_prompt)
-        tools_description = "\n".join([f"- {t['name']}: {t['description']}" for t in relevant_tools])
+Задача: {task_prompt}
 
-        # Крок 3: Синтез фінального YAML Головним Оркестратором
-        synthesis_prompt = f"""
-Проаналізуй 3 плани від різних моделей та доступні інструменти. 
-Створи оптимальний граф виконання у форматі YAML.
-
-Доступні інструменти:
-{tools_description}
-
-Плани моделей:
-{combined_plans}
-
-ВИМОГИ ДО YAML:
-1. Використовуй строго вузли типів: MAIN, SUMMARY, ACTION_EXECUTOR, CRITIC.
-2. Кожен вузол має містити: id, type, instruction, tools (список назв).
-3. Структура:
-   name: pipeline_name
-   nodes:
-     - id: node_1
-       type: ACTION_EXECUTOR
-       instruction: "що зробити"
-       tools: ["назва_інструменту"]
-   edges:
-     - source: node_1
-       target: node_2
-
-Поверни ТІЛЬКИ чистий YAML.
+Варіанти:
+{combined_responses}
 """
         try:
             response = await self.client.chat.completions.create(
-                model=self.orchestrator_model,
+                model=self.judge_model,
                 messages=[
-                    {"role": "system", "content": "Ти Головний Оркестратор. Твоя єдина задача - генерувати валідний YAML граф."},
-                    {"role": "user", "content": synthesis_prompt}
+                    {"role": "system", "content": "Ти Верховний Суддя. Твоя задача - знайти істину та синтезувати ідеальну відповідь на основі думок експертів."},
+                    {"role": "user", "content": judge_prompt}
                 ],
-                temperature=0.1
+                temperature=0.2
             )
-            yaml_content = response.choices[0].message.content
-            # Очищення від markdown-тегів, якщо вони є
-            yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
-            return yaml_content
+            return response.choices[0].message.content
         except Exception as e:
-            return f"Error during synthesis: {str(e)}"
+            return f"❌ Помилка синтезу Суддею: {str(e)}"
 
 ```
 
@@ -5564,64 +5831,6 @@ spec:
     - protocol: TCP
       port: 80
       targetPort: 80
-
-```
-
-**File: `src/App.jsx`**
-```text
-import React, { useEffect } from 'react'
-import Sidebar from './components/layout/Sidebar'
-import TopTabs from './components/layout/TopTabs'
-import CopilotPanel from './components/layout/CopilotPanel'
-import MonacoWrapper from './components/editor/MonacoWrapper'
-import useStore from './store/useStore'
-import FlowCanvas from './components/flow/FlowCanvas'
-import { clsx } from 'clsx'
-
-function App() {
-  const { activeTab, activeFilePath, notifications } = useStore()
-
-  return (
-    <div className="flex h-screen w-full overflow-hidden select-none grid-bg text-sm text-gray-300 relative">
-      <Sidebar />
-      <div className="flex-1 flex flex-col relative z-0">
-        <TopTabs />
-        <div className="flex-1 relative overflow-hidden">
-          {!activeFilePath ? (
-            <div className="absolute inset-0 flex items-center justify-center">
-               <span className="text-gray-500">Select a file from the workspace</span>
-            </div>
-          ) : activeTab === 'code' ? (
-            <div className="absolute inset-0 p-4">
-              <MonacoWrapper />
-            </div>
-          ) : (
-            <div className="absolute inset-0">
-               <FlowCanvas />
-            </div>
-          )}
-        </div>
-      </div>
-      <CopilotPanel />
-      
-      {/* Toast Notifications */}
-      <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-50 flex flex-col items-center space-y-2 pointer-events-none">
-        {notifications.map((n) => (
-          <div key={n.id} className={clsx(
-            "px-4 py-2 rounded-md shadow-lg font-mono text-xs text-white",
-            n.type === 'error' ? "bg-red-500/80 border border-red-400" :
-            n.type === 'success' ? "bg-green-500/80 border border-green-400" :
-            "bg-blue-500/80 border border-blue-400"
-          )}>
-             {n.message}
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-export default App
 
 ```
 
@@ -5682,6 +5891,64 @@ ReactDOM.createRoot(document.getElementById('root')).render(
     <App />
   </React.StrictMode>,
 )
+
+```
+
+**File: `src/App.jsx`**
+```text
+import React, { useEffect } from 'react'
+import Sidebar from './components/layout/Sidebar'
+import TopTabs from './components/layout/TopTabs'
+import CopilotPanel from './components/layout/CopilotPanel'
+import MonacoWrapper from './components/editor/MonacoWrapper'
+import useStore from './store/useStore'
+import FlowCanvas from './components/flow/FlowCanvas'
+import { clsx } from 'clsx'
+
+function App() {
+  const { activeTab, activeFilePath, notifications } = useStore()
+
+  return (
+    <div className="flex h-screen w-full overflow-hidden select-none grid-bg text-sm text-gray-300 relative">
+      <Sidebar />
+      <div className="flex-1 flex flex-col relative z-0">
+        <TopTabs />
+        <div className="flex-1 relative overflow-hidden">
+          {!activeFilePath ? (
+            <div className="absolute inset-0 flex items-center justify-center">
+               <span className="text-gray-500">Select a file from the workspace</span>
+            </div>
+          ) : activeTab === 'code' ? (
+            <div className="absolute inset-0 p-4">
+              <MonacoWrapper />
+            </div>
+          ) : (
+            <div className="absolute inset-0">
+               <FlowCanvas />
+            </div>
+          )}
+        </div>
+      </div>
+      <CopilotPanel />
+      
+      {/* Toast Notifications */}
+      <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-50 flex flex-col items-center space-y-2 pointer-events-none">
+        {notifications.map((n) => (
+          <div key={n.id} className={clsx(
+            "px-4 py-2 rounded-md shadow-lg font-mono text-xs text-white",
+            n.type === 'error' ? "bg-red-500/80 border border-red-400" :
+            n.type === 'success' ? "bg-green-500/80 border border-green-400" :
+            "bg-blue-500/80 border border-blue-400"
+          )}>
+             {n.message}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export default App
 
 ```
 
@@ -5842,6 +6109,55 @@ export default MonacoWrapper
 
 ```
 
+**File: `src/components/flow/NodePalette.jsx`**
+```text
+import React from 'react'
+
+const NodePalette = () => {
+  const onDragStart = (event, nodeType) => {
+    event.dataTransfer.setData('application/reactflow', nodeType)
+    event.dataTransfer.effectAllowed = 'move'
+  }
+
+  return (
+    <div className="absolute top-20 left-4 z-20 flex flex-col space-y-2 p-2 rounded-xl glass-panel shadow-2xl border-white/[0.05]">
+      <div className="text-gray-500 text-[10px] font-bold uppercase tracking-widest mb-1 text-center">Nodes</div>
+      
+      <div 
+        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#10b981]/50 transition-all flex items-center justify-center"
+        onDragStart={(event) => onDragStart(event, 'MAIN')} draggable
+      >
+        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#10b981] flex items-center justify-center">
+            <div className="w-3 h-3 bg-[#10b981] rounded-sm"></div>
+        </div>
+      </div>
+
+      <div 
+        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#eab308]/50 transition-all flex items-center justify-center"
+        onDragStart={(event) => onDragStart(event, 'SUMMARY')} draggable
+      >
+        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#eab308] flex items-center justify-center">
+             <div className="w-3 h-3 bg-[#eab308] rounded-sm"></div>
+        </div>
+      </div>
+
+      <div 
+        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#ef4444]/50 transition-all flex items-center justify-center"
+        onDragStart={(event) => onDragStart(event, 'CRITIC')} draggable
+      >
+        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#ef4444] flex items-center justify-center">
+             <div className="w-3 h-3 bg-[#ef4444] rounded-sm"></div>
+        </div>
+      </div>
+
+    </div>
+  )
+}
+
+export default NodePalette
+
+```
+
 **File: `src/components/flow/FlowCanvas.jsx`**
 ```text
 import React, { useCallback, useRef } from 'react'
@@ -5960,55 +6276,6 @@ const FlowCanvas = () => (
 )
 
 export default FlowCanvas
-
-```
-
-**File: `src/components/flow/NodePalette.jsx`**
-```text
-import React from 'react'
-
-const NodePalette = () => {
-  const onDragStart = (event, nodeType) => {
-    event.dataTransfer.setData('application/reactflow', nodeType)
-    event.dataTransfer.effectAllowed = 'move'
-  }
-
-  return (
-    <div className="absolute top-20 left-4 z-20 flex flex-col space-y-2 p-2 rounded-xl glass-panel shadow-2xl border-white/[0.05]">
-      <div className="text-gray-500 text-[10px] font-bold uppercase tracking-widest mb-1 text-center">Nodes</div>
-      
-      <div 
-        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#10b981]/50 transition-all flex items-center justify-center"
-        onDragStart={(event) => onDragStart(event, 'MAIN')} draggable
-      >
-        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#10b981] flex items-center justify-center">
-            <div className="w-3 h-3 bg-[#10b981] rounded-sm"></div>
-        </div>
-      </div>
-
-      <div 
-        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#eab308]/50 transition-all flex items-center justify-center"
-        onDragStart={(event) => onDragStart(event, 'SUMMARY')} draggable
-      >
-        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#eab308] flex items-center justify-center">
-             <div className="w-3 h-3 bg-[#eab308] rounded-sm"></div>
-        </div>
-      </div>
-
-      <div 
-        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#ef4444]/50 transition-all flex items-center justify-center"
-        onDragStart={(event) => onDragStart(event, 'CRITIC')} draggable
-      >
-        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#ef4444] flex items-center justify-center">
-             <div className="w-3 h-3 bg-[#ef4444] rounded-sm"></div>
-        </div>
-      </div>
-
-    </div>
-  )
-}
-
-export default NodePalette
 
 ```
 
@@ -6638,58 +6905,6 @@ export default useStore
 
 ```
 
-**File: `backend/kafka_producer.py`**
-```python
-import json
-import logging
-from confluent_kafka import Producer
-
-# Setup basic logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-# Kafka configuration
-conf = {
-    'bootstrap.servers': 'localhost:9092',
-    'client.id': 'nexus-orchestrator'
-}
-
-# Initialize producer
-try:
-    producer = Producer(conf)
-except Exception as e:
-    logger.error(f"Failed to initialize Kafka producer: {e}")
-    producer = None
-
-def delivery_report(err, msg):
-    if err is not None:
-        logger.error(f"Message delivery failed: {err}")
-    else:
-        logger.info(f"Message delivered to {msg.topic()} [{msg.partition()}]")
-
-def emit_event(event_type: str, agent_id: str):
-    if producer is None:
-        logger.warning(f"Kafka producer not initialized. Skipping event: {event_type} for {agent_id}")
-        return
-
-    payload = {
-        "event": event_type,
-        "agent_id": agent_id
-    }
-    
-    try:
-        producer.produce(
-            'agent_events', 
-            key=agent_id, 
-            value=json.dumps(payload), 
-            callback=delivery_report
-        )
-        producer.flush()
-    except Exception as e:
-        logger.error(f"Error emitting Kafka event: {e}")
-
-```
-
 **File: `backend/logger.py`**
 ```python
 import logging
@@ -6774,6 +6989,80 @@ class EventLogger:
 
 # Global instance
 nexus_logger = EventLogger()
+
+```
+
+**File: `backend/models.py`**
+```python
+from pydantic import BaseModel
+from typing import List
+
+class AgentConfig(BaseModel):
+    llm_model: str
+    system_prompt: str
+    temperature: float
+    max_steps: int
+
+class AgentModel(BaseModel):
+    agent_id: str
+    name: str
+    status: str
+    config: AgentConfig
+    skills: List[str]
+    inputs: List[str]
+    outputs: List[str]
+
+```
+
+**File: `backend/kafka_producer.py`**
+```python
+import json
+import logging
+from confluent_kafka import Producer
+
+# Setup basic logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Kafka configuration
+conf = {
+    'bootstrap.servers': 'localhost:9092',
+    'client.id': 'nexus-orchestrator'
+}
+
+# Initialize producer
+try:
+    producer = Producer(conf)
+except Exception as e:
+    logger.error(f"Failed to initialize Kafka producer: {e}")
+    producer = None
+
+def delivery_report(err, msg):
+    if err is not None:
+        logger.error(f"Message delivery failed: {err}")
+    else:
+        logger.info(f"Message delivered to {msg.topic()} [{msg.partition()}]")
+
+def emit_event(event_type: str, agent_id: str):
+    if producer is None:
+        logger.warning(f"Kafka producer not initialized. Skipping event: {event_type} for {agent_id}")
+        return
+
+    payload = {
+        "event": event_type,
+        "agent_id": agent_id
+    }
+    
+    try:
+        producer.produce(
+            'agent_events', 
+            key=agent_id, 
+            value=json.dumps(payload), 
+            callback=delivery_report
+        )
+        producer.flush()
+    except Exception as e:
+        logger.error(f"Error emitting Kafka event: {e}")
 
 ```
 
@@ -6966,27 +7255,5 @@ async def get_workflow_status(job_id: str):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
-
-```
-
-**File: `backend/models.py`**
-```python
-from pydantic import BaseModel
-from typing import List
-
-class AgentConfig(BaseModel):
-    llm_model: str
-    system_prompt: str
-    temperature: float
-    max_steps: int
-
-class AgentModel(BaseModel):
-    agent_id: str
-    name: str
-    status: str
-    config: AgentConfig
-    skills: List[str]
-    inputs: List[str]
-    outputs: List[str]
 
 ```

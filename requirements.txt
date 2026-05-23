@@ -5,3 +5,4 @@ pydantic
 python-dotenv
 duckduckgo-search
 fastembed
+pyyaml
