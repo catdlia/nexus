@@ -28,6 +28,21 @@ services:
       timeout: 5s
       retries: 5
 
+  orchestrator-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: orchestrator-backend
+    ports:
+      - "8000:8000"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    volumes:
+      - .:/app
+
   agent-worker:
     build:
       context: .
@@ -46,6 +61,16 @@ services:
       - QDRANT_PORT=6333
     volumes:
       - .:/app
+
+  nexus-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: nexus-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - orchestrator-backend
 
 volumes:
   qdrant_storage:
