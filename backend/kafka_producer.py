@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from confluent_kafka import Producer
 
 # Setup basic logging
@@ -7,8 +8,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Kafka configuration
+kafka_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 conf = {
-    'bootstrap.servers': 'localhost:9092',
+    'bootstrap.servers': kafka_servers,
     'client.id': 'nexus-orchestrator'
 }
 

@@ -1,16 +1,113 @@
 import os
-import shutil
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException, status, Query, Request
+import json
+import logging
+import sys
+import uuid
+import asyncio
+from typing import List
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from kafka_producer import emit_event
-from logger import nexus_logger
-import time
+from confluent_kafka import Producer, Consumer, KafkaException
 
-app = FastAPI(title="NEXUS IDE Orchestrator Backend")
+# Add the project root to sys.path
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Setup CORS
+# Import registry, tools and logger
+from vector_db.tool_registry import ToolRegistry
+from tools.web_search import WebSearchTool
+from backend.logger import nexus_logger
+from backend.models import WorkflowExecute, ChatRequest
+
+CONFIG_DIR = "./backend/configs"
+WORKSPACE_DIR = "./backend/workspace"
+
+# Глобальний стан для хакатону (замінює базу даних для швидкості)
+WORKFLOW_STATUSES = {}
+
+# Kafka producer configuration
+kafka_producer = Producer({'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")})
+
+# Create directories if they don't exist
+os.makedirs(CONFIG_DIR, exist_ok=True)
+os.makedirs(WORKSPACE_DIR, exist_ok=True)
+
+# Initialize the ToolRegistry instance
+# Note: In a production app, these might come from environment variables
+tool_registry = ToolRegistry(
+    host=os.getenv("QDRANT_HOST", "localhost"),
+    port=int(os.getenv("QDRANT_PORT", 6333))
+)
+
+# Фоновий процес для прослуховування кроків від воркерів Іллі
+async def listen_to_agent_steps():
+    conf = {
+        'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+        'group.id': 'fastapi-frontend-bridge',
+        'auto.offset.reset': 'latest'
+    }
+    consumer = Consumer(conf)
+    consumer.subscribe(['agent-steps'])
+    
+    print("📡 FastAPI Consumer слухає топік 'agent-steps'...")
+    try:
+        while True:
+            # Poll Kafka in a separate thread to not block the event loop
+            msg = await asyncio.to_thread(consumer.poll, 0.5)
+            if msg is None:
+                continue
+            if msg.error():
+                continue
+            
+            # Парсимо повідомлення від Іллі
+            try:
+                data = json.loads(msg.value().decode('utf-8'))
+                job_id = data.get("task_id")
+                
+                if job_id:
+                    if job_id not in WORKFLOW_STATUSES:
+                        WORKFLOW_STATUSES[job_id] = {"status": "processing", "active_nodes": [], "logs": []}
+                    
+                    # Оновлюємо статус на основі повідомлень Іллі
+                    step_type = data.get("step_type")
+                    if step_type == "error":
+                        WORKFLOW_STATUSES[job_id]["status"] = "failed"
+                    elif step_type == "final_answer":
+                        WORKFLOW_STATUSES[job_id]["status"] = "completed"
+                    else:
+                        WORKFLOW_STATUSES[job_id]["status"] = "processing"
+                        
+                    WORKFLOW_STATUSES[job_id]["logs"].append(data)
+            except Exception as e:
+                print(f"Error processing Kafka message: {e}")
+    except Exception as e:
+        print(f"Помилка Kafka Consumer у FastAPI: {e}")
+    finally:
+        consumer.close()
+
+# Use lifespan to perform logic during application startup
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # --- Step 1: Automatic tool registration on startup ---
+    try:
+        # We need to pass an instance of the tool, not the class
+        tool_registry.register_tool(WebSearchTool())
+        nexus_logger.log_event(
+            "SYSTEM",
+            "Tools Auto-registration",
+            {"tools": ["WebSearchTool"], "status": "success"}
+        )
+    except Exception as e:
+        nexus_logger.log_error("Startup Tool Registration", e)
+
+    # Запускаємо фоновий процес
+    asyncio.create_task(listen_to_agent_steps())
+
+    yield
+
+
+app = FastAPI(title="NEXUS IDE Orchestrator Backend", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -19,169 +116,223 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Middleware for request logging
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    start_time = time.time()
-    response = await call_next(request)
-    duration = time.time() - start_time
-    
-    nexus_logger.log_api_event(
-        method=request.method,
-        endpoint=str(request.url.path),
-        status_code=response.status_code,
-        details={"duration_ms": round(duration * 1000, 2)}
-    )
-    return response
 
-WORKSPACE_DIR = "./workspace"
-os.makedirs(WORKSPACE_DIR, exist_ok=True)
+# ==========================================
+# NEW: Tool Discovery Endpoints
+# ==========================================
 
-# --- Models ---
+@app.get("/api/v1/tools/search")
+async def search_tools(q: str):
+    """
+    Приймає текстовий запит, викликає пошук у реєстрі інструментів
+    і повертає JSON-список OpenAI-сумісних схем.
+    """
+    nexus_logger.log_event("API", "Tool search requested", {"query": q})
+    try:
+        # Use the instance 'tool_registry' instead of the class
+        matched_tools = tool_registry.search_tools(q)
+        nexus_logger.log_event("API", "Tool search completed", {"query": q, "count": len(matched_tools)})
+        return matched_tools
+    except Exception as e:
+        nexus_logger.log_error("Tool Search Error", e, {"query": q})
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Internal server error during tool search: {str(e)}"
+        )
 
-class FileUpdate(BaseModel):
-    path: str
-    content: str
 
-class FileCreate(BaseModel):
-    path: str
-    is_folder: bool = False
-
-class ChatRequest(BaseModel):
-    message: str
-    context_file: Optional[str] = None
-    context_content: Optional[str] = None
-
-class WorkflowExecute(BaseModel):
-    config_path: str
-
-# --- Helpers ---
+# ==========================================
+# Helpers
+# ==========================================
 
 def get_safe_path(path: str) -> str:
-    # Ensure path is relative and within workspace
-    base_dir = os.path.abspath(WORKSPACE_DIR)
-    safe_path = os.path.abspath(os.path.join(base_dir, path.lstrip("/").lstrip("\\")))
-    if not safe_path.startswith(base_dir):
-         nexus_logger.log_fs_event("ACCESS_DENIED", path, success=False, error="Path outside workspace")
-         raise HTTPException(status_code=403, detail="Access denied")
-    return safe_path
+    """
+    Prevents Path Traversal vulnerabilities by ensuring the resulting path
+    is strictly within the WORKSPACE_DIR.
+    """
+    if not path:
+        raise HTTPException(status_code=400, detail="Path is required")
 
-def build_tree(path: str):
-    tree = []
-    try:
-        for entry in os.scandir(path):
-            if entry.name == ".git" or entry.name == "__pycache__":
-                continue
-            item = {"name": entry.name}
-            if entry.is_dir():
-                item["type"] = "dir"
-                item["children"] = build_tree(entry.path)
-            else:
-                item["type"] = "file"
-            tree.append(item)
-    except Exception as e:
-        nexus_logger.log_error("BUILD_TREE", e, {"path": path})
-    return tree
+    # Normalize the path and join with workspace
+    abs_workspace = os.path.abspath(WORKSPACE_DIR)
+    requested_path = os.path.join(abs_workspace, path)
+    abs_requested = os.path.abspath(requested_path)
 
-# --- Workspace API ---
+    # Check if the absolute requested path starts with the absolute workspace path
+    if not abs_requested.startswith(abs_workspace):
+        nexus_logger.log_event("SECURITY", "Path Traversal Attempt", {"path": path}, level=logging.WARNING)
+        raise HTTPException(status_code=403, detail="Access denied: Path is outside workspace")
+
+    return abs_requested
+
+def get_workspace_node(path: str) -> dict:
+    name = os.path.basename(path)
+    if os.path.isdir(path):
+        return {
+            "name": name,
+            "type": "dir",
+            "children": [get_workspace_node(os.path.join(path, c)) for c in os.listdir(path)]
+        }
+    else:
+        return {"name": name, "type": "file"}
+
 
 @app.get("/api/v1/workspace/tree")
 async def get_workspace_tree():
-    return build_tree(WORKSPACE_DIR)
+    try:
+        if not os.path.exists(WORKSPACE_DIR):
+            return []
+        return [get_workspace_node(os.path.join(WORKSPACE_DIR, c)) for c in os.listdir(WORKSPACE_DIR)]
+    except Exception as e:
+        nexus_logger.log_error("Get Workspace Tree", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.get("/api/v1/workspace/file")
-async def get_file(path: str = Query(...)):
-    safe_path = get_safe_path(path)
-    if not os.path.exists(safe_path) or os.path.isdir(safe_path):
-        nexus_logger.log_fs_event("READ", path, success=False, error="File not found")
+async def get_file(path: str):
+    full_path = get_safe_path(path)
+    if not os.path.exists(full_path) or os.path.isdir(full_path):
         raise HTTPException(status_code=404, detail="File not found")
-    
     try:
-        with open(safe_path, "r", encoding="utf-8") as f:
-            content = f.read()
-            nexus_logger.log_fs_event("READ", path, success=True)
-            return {"content": content}
+        with open(full_path, "r", encoding="utf-8") as f:
+            return {"content": f.read()}
     except Exception as e:
-        nexus_logger.log_error("READ_FILE", e, {"path": path})
+        nexus_logger.log_error("Get File", e, {"path": path})
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.put("/api/v1/workspace/file")
-async def update_file(data: FileUpdate):
-    safe_path = get_safe_path(data.path)
+async def update_file(payload: dict):
+    path = payload.get("path")
+    content = payload.get("content", "")
+    full_path = get_safe_path(path)
+
     try:
-        os.makedirs(os.path.dirname(safe_path), exist_ok=True)
-        with open(safe_path, "w", encoding="utf-8") as f:
-            f.write(data.content)
-        nexus_logger.log_fs_event("UPDATE", data.path, success=True)
-        return {"detail": "File updated"}
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        nexus_logger.log_fs_event("update", path, success=True)
+        return {"status": "success"}
     except Exception as e:
-        nexus_logger.log_fs_event("UPDATE", data.path, success=False, error=str(e))
+        nexus_logger.log_fs_event("update", path, success=False, error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/v1/workspace/file")
-async def create_file(data: FileCreate):
-    safe_path = get_safe_path(data.path)
+async def create_file(payload: dict):
+    path = payload.get("path")
+    is_folder = payload.get("is_folder", False)
+    full_path = get_safe_path(path)
+
     try:
-        if data.is_folder:
-            os.makedirs(safe_path, exist_ok=True)
-            nexus_logger.log_fs_event("CREATE_DIR", data.path, success=True)
+        if is_folder:
+            os.makedirs(full_path, exist_ok=True)
         else:
-            os.makedirs(os.path.dirname(safe_path), exist_ok=True)
-            with open(safe_path, "a") as f:
-                pass
-            nexus_logger.log_fs_event("CREATE_FILE", data.path, success=True)
-        return {"detail": "Created"}
+            os.makedirs(os.path.dirname(full_path), exist_ok=True)
+            with open(full_path, "w", encoding="utf-8") as f:
+                f.write("")
+        nexus_logger.log_fs_event("create", path, success=True)
+        return {"status": "success"}
     except Exception as e:
-        nexus_logger.log_fs_event("CREATE", data.path, success=False, error=str(e))
+        nexus_logger.log_fs_event("create", path, success=False, error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.delete("/api/v1/workspace/file")
-async def delete_file(path: str = Query(...)):
-    safe_path = get_safe_path(path)
-    if not os.path.exists(safe_path):
-        nexus_logger.log_fs_event("DELETE", path, success=False, error="Not found")
+async def delete_file(path: str):
+    full_path = get_safe_path(path)
+    if not os.path.exists(full_path):
         raise HTTPException(status_code=404, detail="Not found")
-    
     try:
-        if os.path.isdir(safe_path):
-            shutil.rmtree(safe_path)
+        if os.path.isdir(full_path):
+            import shutil
+            shutil.rmtree(full_path)
         else:
-            os.remove(safe_path)
-        nexus_logger.log_fs_event("DELETE", path, success=True)
-        return {"detail": "Deleted"}
+            os.remove(full_path)
+        nexus_logger.log_fs_event("delete", path, success=True)
+        return {"status": "success"}
     except Exception as e:
-        nexus_logger.log_fs_event("DELETE", path, success=False, error=str(e))
+        nexus_logger.log_fs_event("delete", path, success=False, error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- Copilot API ---
 
 @app.post("/api/v1/copilot/chat")
 async def copilot_chat(data: ChatRequest):
-    nexus_logger.log_event("COPILOT", "CHAT_REQUEST", {"context_file": data.context_file})
-    return {"text": "This is a mock AI response. I see you are working on " + (data.context_file or "nothing specific") + "."}
+    request_id = str(uuid.uuid4())
+    
+    payload = {
+        "request_id": request_id,
+        "message": data.message,
+        "context_file": data.context_file,
+        "context_content": data.context_content
+    }
+    
+    try:
+        kafka_producer.produce(
+            "copilot-requests", 
+            key=request_id, 
+            value=json.dumps(payload).encode('utf-8')
+        )
+        kafka_producer.flush()
+        
+        nexus_logger.log_event("COPILOT", "CHAT_REQUEST_SENT_TO_KAFKA", {"request_id": request_id})
+        return {"text": "Запит відправлено Оркестратору. Граф генерується..."}
+    except Exception as e:
+        nexus_logger.log_error("Copilot Chat Error", e)
+        raise HTTPException(status_code=500, detail=str(e))
 
-# --- Workflow API ---
 
 @app.post("/api/v1/workflow/execute")
 async def execute_workflow(data: WorkflowExecute):
-    job_id = "mock-job-123"
-    nexus_logger.log_workflow_event("START", job_id, {"config": data.config_path})
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    safe_path = get_safe_path(data.config_path)
+    
+    # Читаємо YAML, який зберіг фронтенд
     try:
-        emit_event("workflow_started", data.config_path)
+        with open(safe_path, "r", encoding="utf-8") as f:
+            yaml_content = f.read()
+    except Exception as e:
+        nexus_logger.log_error("Read YAML Error", e, {"path": safe_path})
+        raise HTTPException(status_code=404, detail="YAML файл не знайдено")
+
+    # Формуємо payload для Іллі
+    payload = {
+        "task_id": job_id,
+        "yaml_content": yaml_content
+    }
+    
+    try:
+        # Кидаємо в топік, як просив Ілля
+        kafka_producer.produce(
+            "workflow-execute-requests", 
+            key=job_id, 
+            value=json.dumps(payload).encode('utf-8')
+        )
+        kafka_producer.flush()
+        
+        # Ініціалізуємо статус
+        WORKFLOW_STATUSES[job_id] = {"status": "processing", "active_nodes": [], "logs": []}
+        nexus_logger.log_workflow_event("START", job_id, {"config": data.config_path})
+        
         return {"job_id": job_id}
     except Exception as e:
-        nexus_logger.log_error("WORKFLOW_TRIGGER", e, {"config": data.config_path})
-        raise HTTPException(status_code=500, detail="Failed to trigger workflow")
+        nexus_logger.log_error("Kafka Produce Error", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.get("/api/v1/workflow/status/{job_id}")
 async def get_workflow_status(job_id: str):
     nexus_logger.log_workflow_event("STATUS_CHECK", job_id)
-    return {
-        "status": "completed", 
+    # Віддаємо те, що наш фоновий процес вичитав з Kafka від Іллі
+    status_data = WORKFLOW_STATUSES.get(job_id, {
+        "status": "pending", 
         "active_nodes": [],
         "job_id": job_id
-    }
+    })
+    return status_data
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)

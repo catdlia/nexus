@@ -1,7 +1,7 @@
 import json
 import time
 from typing import List, Dict, Any
-from groq import Groq
+from groq import AsyncGroq
 from tools.base_tool import BaseTool
 from confluent_kafka import Producer
 
@@ -10,7 +10,7 @@ class AgentEngine:
     Головний рушій агента, що реалізує ReAct-цикл з використанням Groq API.
     """
     def __init__(self, api_key: str, tools: List[BaseTool], kafka_producer: Producer):
-        self.client = Groq(api_key=api_key)
+        self.client = AsyncGroq(api_key=api_key)
         self.tools = {t.name: t for t in tools}
         self.openai_tools = [t.to_openai_tool() for t in tools]
         self.producer = kafka_producer
@@ -58,13 +58,13 @@ class AgentEngine:
             try:
                 self._send_to_kafka(task_id, "thought", f"Аналізую крок {step}...")
 
-                # Запит до Groq
-                response = self.client.chat.completions.create(
+                # Запит до Groq (асинхронно)
+                response = await self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
                     tools=self.openai_tools,
                     tool_choice="auto",
-                    temperature=0.1 # Зменшуємо температуру для стабільності інструментів
+                    temperature=0.1
                 )
                 
                 response_message = response.choices[0].message

@@ -5,3 +5,5 @@ pydantic
 python-dotenv
 duckduckgo-search
 fastembed
+fastapi
+uvicorn

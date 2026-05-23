@@ -15,3 +15,11 @@ class AgentModel(BaseModel):
     skills: List[str]
     inputs: List[str]
     outputs: List[str]
+
+class WorkflowExecute(BaseModel):
+    config_path: str
+
+class ChatRequest(BaseModel):
+    message: str
+    context_file: str = None
+    context_content: str = None
