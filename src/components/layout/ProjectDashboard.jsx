@@ -38,7 +38,7 @@ const ProjectDashboard = () => {
           </div>
 
           {/* Existing Projects */}
-          {projects.map((project) => (
+          {projects?.map((project) => (
             <div 
               key={project.id}
               onClick={() => selectProject(project.id)}

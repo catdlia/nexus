@@ -5,6 +5,41 @@ import { WorkspaceAPI, CopilotAPI, WorkflowAPI } from '../api/services'
 
 const useStore = create((set, get) => ({
   // UI State
+     projects: [],
+  activeProjectId: null,
+
+  createProject: (name) => {
+    const newProject = {
+      id: `proj-${Date.now()}`,
+      name: name || `XAI Project #${(get().projects || []).length + 1}`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    set((state) => ({
+      projects: [...(state.projects || []), newProject]
+    }));
+
+    get().selectProject(newProject.id);
+  },
+
+  selectProject: (id) => {
+    set({
+      activeProjectId: id,
+      executionStatus: 'idle',
+      nodes: [],
+      edges: [],
+      selectedNodeData: null,
+      messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті.' }],
+      isThinking: false,
+      pollIntervalId: null,
+      activeAnalysisId: null
+    });
+  },
+
+  closeProject: () => {
+    set({ activeProjectId: null });
+  },
   activeTab: 'graph',
   setActiveTab: (tab) => set({ activeTab: tab }),
 
@@ -235,7 +270,7 @@ const useStore = create((set, get) => ({
       }))
 
       const newEdges = (data.edges || []).map((edge, index) => ({
-        id: \`e-\${edge.source}-\${edge.target}-\${index}\`,
+        id: `e-\${edge.source}-\${edge.target}-\${index}`,
         source: edge.source,
         target: edge.target,
         animated: true,
