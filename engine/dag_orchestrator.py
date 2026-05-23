@@ -78,6 +78,9 @@ class DagOrchestrator:
                 
                 print(f"▶️ Запуск ноди {node_id} (Тип: {node_type})")
                 
+                # Повідомляємо UI про початок виконання ноди
+                self.engine._send_to_kafka(task_id, step_type="node_started", content={"node_id": node_id}, status="processing")
+                
                 # Витягуємо схеми інструментів
                 schemas_list = []
                 for t_name in tool_names:
@@ -101,6 +104,9 @@ class DagOrchestrator:
                     # Відправляємо сигнал в Kafka про фейл пайплайну
                     self.engine._send_to_kafka(task_id, "workflow_failed", f"Пайплайн зупинено на ноді {node_id}. Причина: {result}", status="failed")
                     return
+                
+                # Повідомляємо UI про успішне завершення ноди
+                self.engine._send_to_kafka(task_id, step_type="node_finished", content={"node_id": node_id}, status="processing")
                     
             print(f"✅ Виконання графа для задачі {task_id} успішно завершено.")
             self.engine._send_to_kafka(task_id, "workflow_completed", "Всі ноди виконані успішно.", status="completed")

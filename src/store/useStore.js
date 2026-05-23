@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { applyNodeChanges, applyEdgeChanges } from 'reactflow'
 import yaml from 'js-yaml'
+import { WorkspaceAPI, CopilotAPI, WorkflowAPI } from '../api/services'
 
 const useStore = create((set, get) => ({
   // --- PROJECT MANAGEMENT STATE ---
@@ -12,7 +13,7 @@ const useStore = create((set, get) => ({
       set((state) => ({ notifications: state.notifications.filter(n => n.id !== id) }));
     }, 4000);
   },
-    projects: [],
+  projects: [],
   activeProjectId: null,
 
   createProject: (name) => {
@@ -65,8 +66,29 @@ const useStore = create((set, get) => ({
     { role: 'model', text: 'XAI Дашборд ініціалізовано. Опишіть задачу для аналізу.' }
   ],
 
+  // File System State
+  tree: [],
+  activeFilePath: null,
+  fileContent: '',
+  
   fetchWorkspace: async () => {
-    // This could be updated to fetch files specific to the active project
+    try {
+      const tree = await WorkspaceAPI.getTree();
+      set({ tree: tree || [] });
+    } catch (e) {
+      console.error("Failed to fetch workspace", e);
+      set({ tree: [] });
+    }
+  },
+
+  setActiveFile: async (path) => {
+    set({ activeFilePath: path });
+    try {
+      const data = await WorkspaceAPI.getFile(path);
+      set({ fileContent: data.content });
+    } catch (e) {
+      console.error("Failed to fetch file", e);
+    }
   },
 
   createNewAnalysis: () => {
@@ -120,20 +142,40 @@ const useStore = create((set, get) => ({
       get().createNewAnalysis();
     }
 
-    set((state) => ({
+    // Зберігаємо історію до додавання нового повідомлення
+    const currentMessages = get().messages;
+    const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
+
+    set((state) => ({ 
       messages: [...state.messages, { role: 'user', text }],
       executionStatus: 'processing',
       isThinking: true,
       traceGraph: { nodes: [], edges: [] }
     }));
 
-    setTimeout(() => {
-      get().renderYamlTrace([]);
-    }, 3000);
+    try {
+      const { activeFilePath, fileContent } = get();
+      // Передаємо history 4-м аргументом!
+      const response = await CopilotAPI.chat(text, activeFilePath || "", fileContent, history);
+      set((state) => ({
+        messages: [...state.messages, { role: 'model', text: response.text || response }],
+        isThinking: false
+      }))
+      
+      // Симуляція відображення графу після відповіді (або за логікою воркера)
+      if (response.includes("ACTION_TRIGGER_EXECUTION")) {
+         // Тут зазвичай починається моніторинг Kafka, але для UI-тесту викличемо рендер
+         setTimeout(() => get().renderYamlTrace([]), 1000);
+      }
+    } catch (e) {
+      set((state) => ({
+        messages: [...state.messages, { role: 'model', text: 'Помилка з\'єднання з сервером Copilot.' }],
+        isThinking: false
+      }))
+    }
   },
 
   renderYamlTrace: (kafkaLogs) => {
-    // Збагачений YAML з логікою, часом і даними для шин (ребер)
     const mockYamlStructure = `
 name: xai_standard_trace
 nodes:
@@ -211,7 +253,7 @@ edges:
 
       const parsedNodes = data.nodes.map((n, idx) => ({
         id: n.id,
-        type: 'universal', // ВАЖЛИВО: Кажемо React Flow використовувати наш красивий компонент!
+        type: 'universal',
         position: { x: 250, y: idx * 180 + 50 },
         data: {
           label: n.id,
@@ -225,7 +267,7 @@ edges:
         source: e.source,
         target: e.target,
         animated: true,
-        data: e.data, // ВАЖЛИВО: Передаємо дані ребра, щоб їх бачив інспектор при кліку
+        data: e.data,
         style: {
           stroke: e.source === 'node_validator' ? '#ef4444' : '#10b981',
           strokeWidth: 2

@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import List
+from typing import List, Dict, Any
 
 class AgentConfig(BaseModel):
     llm_model: str
@@ -23,3 +23,4 @@ class ChatRequest(BaseModel):
     message: str
     context_file: str = None
     context_content: str = None
+    history: List[Dict[str, Any]] = []
