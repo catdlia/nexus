@@ -1,95 +1,76 @@
-import asyncio
 import json
-import yaml
+import os
+import time
+from dataclasses import dataclass, asdict
 from typing import List, Dict, Any
 from groq import AsyncGroq
-from vector_db.tool_registry import ToolRegistry
+
+@dataclass
+class ActionLog:
+    timestamp: str
+    action_type: str        # "tool_call", "thought", "verification", "summary", "observation"
+    tool_name: str | None = None
+    input_data: Any = None
+    output_data: Any = None
+    step_summary: str | None = None
 
 class GraphCompiler:
     """
-    Генератор Графа виконання (Graph Compiler). 
-    Реалізує концепцію 'Зоопарк моделей' для синтезу оптимального плану.
+    Групує мікро-дії агента у логічні високорівневі ноди для візуалізації.
+    Використовує LLM для класифікації та іменування нод.
     """
-    def __init__(self, api_key: str, tool_registry: ToolRegistry):
+    def __init__(self, api_key: str):
         self.client = AsyncGroq(api_key=api_key)
-        self.tool_registry = tool_registry
-        # Моделі для зоопарку
-        self.zoo_models = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768"
-        ]
-        self.orchestrator_model = "llama-3.3-70b-versatile"
+        self.model = "llama-3.1-8b-instant"
 
-    async def _get_model_plan(self, model: str, user_prompt: str) -> str:
-        """Отримує покроковий план від конкретної моделі."""
+    async def classify_batch_to_node_label(self, actions: List[ActionLog]) -> str:
+        """Класифікує групу дій та дає їм зрозумілу назву."""
+        summary = "\n".join([f"- {a.action_type}: {str(a.tool_name or '')}" for a in actions])
+        prompt = f"""
+Проаналізуй список дій AI-агента і дай цій групі дій одну коротку назву (2-4 слова) українською мовою.
+Назва має описувати суть етапу (наприклад: "Збір ринкових даних", "Аналіз логів", "Валідація результату").
+
+Список дій:
+{summary}
+
+Назва:"""
         try:
-            response = await self.client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "Ти архітектор ШІ-систем. Запропонуй покроковий план вирішення задачі."},
-                    {"role": "user", "content": f"Задача: {user_prompt}"}
-                ],
-                max_tokens=1000
+            resp = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=20,
+                temperature=0.0
             )
-            return f"--- План від {model} ---\n{response.choices[0].message.content}"
-        except Exception as e:
-            return f"Помилка моделі {model}: {str(e)}"
+            return resp.choices[0].message.content.strip().strip('"')
+        except:
+            return "Опрацювання даних"
 
-    async def compile_graph(self, user_prompt: str) -> str:
+    def determine_node_type(self, actions: List[ActionLog]) -> str:
+        """Визначає тип ноди на основі складу дій."""
+        types = [a.action_type for a in actions]
+        if "verification" in types: return "CRITIC"
+        if "summary" in types: return "SUMMARY"
+        if any(a.tool_name for a in actions): return "MAIN"
+        return "UNIVERSAL"
+
+    async def compile_incremental(self, current_nodes: List[Dict], new_actions: List[ActionLog], job_id: str) -> List[Dict]:
         """
-        Головний метод: Зоопарк -> Синтез -> YAML
+        Додає нову ноду або оновлює існуючу на основі нових логів.
+        Для простоти хакатону: кожна група дій у ReAct-кроці = 1 нода.
         """
-        print(f"🏗️ Починаю компіляцію графа для: {user_prompt[:50]}...")
+        if not new_actions:
+            return current_nodes
 
-        # Крок 1: Паралельний запуск Зоопарку моделей
-        tasks = [self._get_model_plan(model, user_prompt) for model in self.zoo_models]
-        plans = await asyncio.gather(*tasks)
-        combined_plans = "\n\n".join(plans)
-
-        # Крок 2: Пошук інструментів у реєстрі
-        relevant_tools = self.tool_registry.find_tools_for_task(user_prompt)
-        tools_description = "\n".join([f"- {t['name']}: {t['description']}" for t in relevant_tools])
-
-        # Крок 3: Синтез фінального YAML Головним Оркестратором
-        synthesis_prompt = f"""
-Проаналізуй 3 плани від різних моделей та доступні інструменти. 
-Створи оптимальний граф виконання у форматі YAML.
-
-Доступні інструменти:
-{tools_description}
-
-Плани моделей:
-{combined_plans}
-
-ВИМОГИ ДО YAML:
-1. Використовуй строго вузли типів: MAIN, SUMMARY, ACTION_EXECUTOR, CRITIC.
-2. Кожен вузол має містити: id, type, instruction, tools (список назв).
-3. Структура:
-   name: pipeline_name
-   nodes:
-     - id: node_1
-       type: ACTION_EXECUTOR
-       instruction: "що зробити"
-       tools: ["назва_інструменту"]
-   edges:
-     - source: node_1
-       target: node_2
-
-Поверни ТІЛЬКИ чистий YAML.
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.orchestrator_model,
-                messages=[
-                    {"role": "system", "content": "Ти Головний Оркестратор. Твоя єдина задача - генерувати валідний YAML граф."},
-                    {"role": "user", "content": synthesis_prompt}
-                ],
-                temperature=0.1
-            )
-            yaml_content = response.choices[0].message.content
-            # Очищення від markdown-тегів, якщо вони є
-            yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
-            return yaml_content
-        except Exception as e:
-            return f"Error during synthesis: {str(e)}"
+        label = await self.classify_batch_to_node_label(new_actions)
+        node_type = self.determine_node_type(new_actions)
+        
+        new_node = {
+            "id": f"node_{len(current_nodes)}",
+            "label": label,
+            "node_type": node_type,
+            "actions": [asdict(a) for a in new_actions],
+            "actions_count": len(new_actions),
+            "status": "completed"
+        }
+        
+        return current_nodes + [new_node]

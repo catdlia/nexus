@@ -1,66 +1,49 @@
 import asyncio
 from groq import AsyncGroq
+import os
 
-class ConsensusEngine:
-    """
-    Рушій Консиліуму (Triangulation Engine).
-    Захищає від галюцинацій шляхом паралельного опитування кількох моделей та синтезу найкращої відповіді Суддею.
-    """
-    def __init__(self, api_key: str):
-        self.client = AsyncGroq(api_key=api_key)
-        self.expert_models = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768"
-        ]
-        self.judge_model = "llama-3.3-70b-versatile"
+MODELS_ZOO = [
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-120b",
+]
+JUDGE_MODEL = "llama-3.1-8b-instant"
 
-    async def _ask_expert(self, model: str, task_prompt: str) -> str:
-        """Опитує конкретного експерта."""
+async def triangulate(task: str, context: str) -> str:
+    """Run task through model zoo in parallel, synthesize with judge."""
+    # Assuming API key is set in environment, or we use a global client.
+    # To keep it robust, we'll instantiate standard AsyncGroq which picks up GROQ_API_KEY.
+    client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
+    
+    async def query_model(model: str) -> str:
         try:
-            response = await self.client.chat.completions.create(
+            resp = await client.chat.completions.create(
                 model=model,
                 messages=[
-                    {"role": "system", "content": "Ти експерт. Виріши задачу максимально точно."},
-                    {"role": "user", "content": task_prompt}
+                    {"role": "system", "content": "You are an expert AI architect. Be concise."},
+                    {"role": "user", "content": f"Context: {context}\n\nTask: {task}"}
                 ],
-                temperature=0.4
+                max_tokens=1000
             )
-            return f"--- Відповідь від {model} ---\n{response.choices[0].message.content}"
+            return f"[{model}]: {resp.choices[0].message.content}"
         except Exception as e:
-            return f"--- Відповідь від {model} (Помилка) ---\n{str(e)}"
-
-    async def get_consensus(self, task_prompt: str) -> str:
-        """
-        Робить паралельно 3 запити, отримує різні варіанти,
-        потім Суддя синтезує єдиний ідеальний результат.
-        """
-        print(f"⚖️ Запуск Консиліуму для задачі: {task_prompt[:50]}...")
-        
-        # 1. Паралельне опитування експертів
-        tasks = [self._ask_expert(model, task_prompt) for model in self.expert_models]
-        expert_responses = await asyncio.gather(*tasks)
-        combined_responses = "\n\n".join(expert_responses)
-
-        # 2. Синтез Суддею
-        judge_prompt = f"""
-Ось 3 варіанти вирішення задачі від різних експертів. 
-Проаналізуй їх, знайди помилки, об'єднай найкращі ідеї і видай один ідеальний фінальний результат.
-
-Задача: {task_prompt}
-
-Варіанти:
-{combined_responses}
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.judge_model,
-                messages=[
-                    {"role": "system", "content": "Ти Верховний Суддя. Твоя задача - знайти істину та синтезувати ідеальну відповідь на основі думок експертів."},
-                    {"role": "user", "content": judge_prompt}
-                ],
-                temperature=0.2
-            )
-            return response.choices[0].message.content
-        except Exception as e:
-            return f"❌ Помилка синтезу Суддею: {str(e)}"
+            return f"[{model}]: Error - {str(e)}"
+    
+    # TRUE PARALLEL execution
+    responses = await asyncio.gather(*[query_model(m) for m in MODELS_ZOO])
+    
+    # Judge synthesizes
+    combined = "\n\n".join(responses)
+    try:
+        judge_resp = await client.chat.completions.create(
+            model=JUDGE_MODEL,
+            messages=[{
+                "role": "user",
+                "content": f"You are a judge. Synthesize these expert opinions into one best answer.\n\n{combined}\n\nTask was: {task}\n\nProvide the single best consensus answer:"
+            }],
+            max_tokens=800
+        )
+        return judge_resp.choices[0].message.content
+    except Exception as e:
+        return f"❌ Error during consensus synthesis: {str(e)}\n\nRaw Responses:\n{combined}"

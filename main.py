@@ -16,6 +16,7 @@ from tools.http_request import HttpTool
 from engine.react_loop import AgentEngine
 from engine.copilot import CopilotEngine
 from engine.tool_generator import ToolGenerator
+from engine.dag_orchestrator import DagOrchestrator
 
 load_dotenv()
 
@@ -29,7 +30,6 @@ async def main():
     
     producer = Producer({'bootstrap.servers': kafka_servers})
     consumer = Consumer(conf_consumer)
-    # Зменшили кількість топіків, бо граф будується динамічно
     consumer.subscribe(['copilot-requests'])
 
     qdrant_host = os.getenv("QDRANT_HOST", "localhost")
@@ -51,8 +51,9 @@ async def main():
     engine = AgentEngine(api_key=api_key, kafka_producer=producer, memory=memory, available_tools=tools_dict)
     tool_generator = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
     copilot = CopilotEngine(api_key=api_key, tool_generator=tool_generator)
+    orchestrator = DagOrchestrator(agent_engine=engine, tool_generator=tool_generator, tool_registry=tool_registry)
 
-    print("🚀 NEXUS Autonomous Worker запущено! (Graph as a Mirror Enabled)")
+    print("🚀 NEXUS Autonomous Worker із Менеджером Фаз запущено!")
 
     run = True
     def stop(s, f): nonlocal run; run = False
@@ -76,31 +77,35 @@ async def main():
                         history=payload.get("history", [])
                     )
 
+                    # Extract Task/Intent
                     if response.startswith("ACTION_TRIGGER_EXECUTION:"):
                         task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
                         
                         confirm_text = (
-                            f"🚀 План затверджено! Починаю автономне виконання.\n\n"
+                            f"🚀 План затверджено! Починаю Побудову (ALPHA).\n\n"
                             f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
                             f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
                         )
                         producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
                         
-                        # Запуск автономного рушія у фоні
-                        asyncio.create_task(engine.run(task_id=task_id, prompt=task_desc))
+                        # Запуск Alpha-фази через Оркестратор
+                        asyncio.create_task(orchestrator.run_alpha_phase({"task_summary": task_desc}, task_id))
+                    
+                    elif "Requirements Artifact" in response:
+                        # User feedback on requirement gathering
+                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
+                    
                     else:
                         producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
                     
                     producer.flush()
                 except Exception as e:
-                    error_msg = f"❌ Внутрішня помилка воркера: {str(e)}"
-                    print(error_msg)
-                    traceback.print_exc()
+                    error_msg = f"❌ Помилка воркера: {str(e)}"
                     producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": error_msg}))
                     producer.flush()
 
         except Exception as e:
-            print(f"❌ Критична помилка циклу воркера: {e}")
+            print(f"❌ Критична помилка: {e}")
             await asyncio.sleep(1)
 
     consumer.close()

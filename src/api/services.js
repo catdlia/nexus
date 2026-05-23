@@ -33,6 +33,10 @@ export const CopilotAPI = {
       history
     });
     return response.data;
+  },
+  getTools: async () => {
+    const response = await apiClient.get('/tools');
+    return response.data;
   }
 };
 

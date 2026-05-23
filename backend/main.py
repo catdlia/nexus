@@ -5,12 +5,18 @@ import sys
 import uuid
 import asyncio
 import yaml
+import secrets
 from typing import List, Dict
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, status, Query
+from fastapi import FastAPI, HTTPException, status, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from confluent_kafka import Producer, Consumer
+from groq import AsyncGroq
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Add the project root to sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,6 +28,7 @@ from backend.models import WorkflowExecute, ChatRequest
 
 CONFIG_DIR = "./backend/configs"
 WORKSPACE_DIR = "./backend/workspace"
+STATIC_DIR = "./backend/static"
 
 WORKFLOW_STATUSES = {} # job_id -> {status, active_nodes, logs}
 COPILOT_EVENTS: Dict[str, asyncio.Event] = {}
@@ -31,11 +38,33 @@ kafka_producer = Producer({'bootstrap.servers': os.getenv("KAFKA_BOOTSTRAP_SERVE
 
 os.makedirs(CONFIG_DIR, exist_ok=True)
 os.makedirs(WORKSPACE_DIR, exist_ok=True)
+os.makedirs(STATIC_DIR, exist_ok=True)
 
 tool_registry = ToolRegistry(
     host=os.getenv("QDRANT_HOST", "localhost"),
     port=int(os.getenv("QDRANT_PORT", 6333))
 )
+
+groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
+
+async def guardrail_check(user_input: str) -> dict:
+    """
+    llama-prompt-guard-2-86m classifier check.
+    """
+    try:
+        # We try the specific model, but if it fails (e.g. not found), we fail open
+        response = await groq_client.chat.completions.create(
+            model="meta-llama/llama-prompt-guard-2-86m",
+            messages=[{"role": "user", "content": user_input}]
+        )
+        label = response.choices[0].message.content.strip().upper()
+        # Extremely lenient: only block if the model explicitly says INJECTION or JAILBREAK
+        is_unsafe = "INJECTION" in label or "JAILBREAK" in label
+        return {"safe": not is_unsafe, "label": label}
+    except Exception as e:
+        # If model is not available or other error, don't block the user
+        print(f"Guardrail Bypass (Error: {e})")
+        return {"safe": True, "label": "BYPASS"}
 
 async def listen_to_agent_steps():
     conf = {
@@ -99,6 +128,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="NEXUS IDE Orchestrator Backend", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # --- Workspace API ---
 def get_safe_path(p):
@@ -125,6 +155,25 @@ async def update_file(p: dict):
 # --- Copilot & Workflow ---
 @app.post("/api/v1/copilot/chat")
 async def copilot_chat(data: ChatRequest):
+    print(f"DEBUG: Incoming chat request: {data.message}")
+    # Task 3: Guardrail Check
+    safety = await guardrail_check(data.message)
+    if not safety["safe"]:
+        # Emit Kafka event to turn node RED
+        rid = str(uuid.uuid4())
+        error_payload = {
+            "task_id": rid,
+            "step_type": "error",
+            "content": f"Safety Violation: {safety['label']}"
+        }
+        kafka_producer.produce("agent-steps", value=json.dumps(error_payload).encode('utf-8'))
+        kafka_producer.flush()
+        
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Safety Filter Blocked: {safety['label']}"
+        )
+
     rid = str(uuid.uuid4())
     COPILOT_EVENTS[rid] = asyncio.Event()
     
@@ -150,18 +199,29 @@ async def copilot_chat(data: ChatRequest):
 @app.get("/api/v1/workflow/status/{job_id}")
 async def get_status(job_id: str): return WORKFLOW_STATUSES.get(job_id, {"status": "pending"})
 
+@app.get("/api/v1/tools")
+async def get_tools():
+    """Returns all registered tools for the configuration panel."""
+    results, _ = tool_registry.client.scroll(collection_name=tool_registry.collection_name, limit=100)
+    return [res.payload for res in results]
+
+@app.post("/api/v1/agents/{agent_id}/deploy")
+async def deploy_agent(agent_id: str):
+    api_key = f"nxs_live_{secrets.token_urlsafe(24)}"
+    return {
+        "api_key": api_key,
+        "api_endpoint": "/api/v1/copilot/chat",
+        "iframe_code": f'<iframe src="http://localhost:8000/api/v1/widget/{agent_id}" width="400" height="600" style="border:none;border-radius:12px;box-shadow:0 10px 25px rgba(0,0,0,0.5);"></iframe>',
+        "widget_script": f'<script src="http://localhost:8000/static/widget.js" data-agent="{agent_id}" data-key="{api_key}"></script>'
+    }
+
 # --- XAI Graph API (Graph as a Mirror) ---
 @app.get("/api/v1/workflow/graph/{job_id}")
 async def get_xai_graph(job_id: str):
-    """
-    Будує граф динамічно на основі логів Kafka (Graph as a Mirror).
-    НЕ використовує статичний YAML.
-    """
     if job_id not in WORKFLOW_STATUSES:
         raise HTTPException(status_code=404, detail="Workflow not found")
     
     job_data = WORKFLOW_STATUSES[job_id]
-    
     nodes_map = {}
     edges = []
     
@@ -176,7 +236,6 @@ async def get_xai_graph(job_id: str):
             node_id = content.get("node_id") if isinstance(content, dict) else str(uuid.uuid4())
             label = content.get("label", "Крок") if isinstance(content, dict) else "Крок"
             
-            # Створюємо нову ноду
             nodes_map[node_id] = {
                 "id": node_id,
                 "type": "ACTION_EXECUTOR",
@@ -190,7 +249,6 @@ async def get_xai_graph(job_id: str):
                 }
             }
             
-            # Зв'язуємо з попередньою нодою, якщо вона є
             if last_node_id:
                 edges.append({
                     "id": f"e-{last_node_id}-{node_id}",
@@ -217,10 +275,25 @@ async def get_xai_graph(job_id: str):
             elif step_type == "final_answer":
                 target_meta["summary"] = str(content)
 
-    return {
-        "nodes": list(nodes_map.values()),
-        "edges": edges
-    }
+    return {"nodes": list(nodes_map.values()), "edges": edges}
+
+# --- SSE Streaming ---
+@app.get("/api/v1/stream/{job_id}")
+async def stream_job_events(job_id: str, request: Request):
+    async def event_generator():
+        last_log_idx = 0
+        while True:
+            if await request.is_disconnected(): break
+            if job_id in WORKFLOW_STATUSES:
+                status_data = WORKFLOW_STATUSES[job_id]
+                current_logs = status_data.get("logs", [])
+                if len(current_logs) > last_log_idx:
+                    for i in range(last_log_idx, len(current_logs)):
+                        yield f"data: {json.dumps({'event': 'log', 'payload': current_logs[i]})}\n\n"
+                    last_log_idx = len(current_logs)
+                yield f"data: {json.dumps({'event': 'status_update', 'payload': status_data.get('status')})}\n\n"
+            await asyncio.sleep(1)
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 # --- WIDGET API ---
 @app.get("/api/v1/widget/{job_id}", response_class=HTMLResponse)
@@ -241,13 +314,13 @@ async def get_widget(job_id: str):
                 b.innerHTML += '<div style="margin-bottom:5px;color:#94a3b8;">You: ' + val + '</div>';
                 i.value = '';
                 try {{
-                    const res = await fetch('/api/v1/widget/{job_id}/chat', {{
+                    const res = await fetch('/api/v1/copilot/chat', {{
                         method: 'POST',
                         headers: {{'Content-Type': 'application/json'}},
                         body: JSON.stringify({{message: val}})
                     }});
                     const data = await res.json();
-                    b.innerHTML += '<div style="margin-bottom:5px;color:#3b82f6;">Agent: ' + data.detail + '</div>';
+                    b.innerHTML += '<div style="margin-bottom:5px;color:#3b82f6;">Agent: ' + data.text + '</div>';
                 }} catch {{ b.innerHTML += '<div>Error</div>'; }}
             }}
         </script>

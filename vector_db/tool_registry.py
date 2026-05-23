@@ -1,8 +1,10 @@
 import json
 import uuid
+import os
 from typing import List, Dict, Any, Optional
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
+from qdrant_client.models import VectorParams, Distance
 from fastembed import TextEmbedding
 from tools.base_tool import BaseTool
 
@@ -12,29 +14,35 @@ class ToolRegistry:
     Реєстр інструментів, що використовує Qdrant для семантичного пошуку підходящих інструментів для задачі.
     """
 
-    def __init__(self, host: str = "localhost", port: int = 6333):
-        self.client = QdrantClient(host=host, port=port)
-        self.collection_name = "tool_registry"
+    def __init__(self, host: str = None, port: int = None):
+        # Use env vars if not provided, fallback to defaults
+        q_host = host or os.getenv("QDRANT_HOST", "localhost")
+        q_port = port or int(os.getenv("QDRANT_PORT", 6333))
+        
+        self.client = QdrantClient(host=q_host, port=q_port)
+        self.collection_name = "nexus_tools"
         self._embedding_model = None
         self._ensure_collection()
 
     @property
     def embedding_model(self):
         if self._embedding_model is None:
-            print("⏳ Завантаження моделі ембедінгів для інструментів...")
+            # Using fastembed for performance in the hackathon
             self._embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
         return self._embedding_model
 
     def _ensure_collection(self):
         try:
-            if not self.client.collection_exists(self.collection_name):
+            collections = [c.name for c in self.client.get_collections().collections]
+            if self.collection_name not in collections:
                 self.client.create_collection(
                     collection_name=self.collection_name,
-                    vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE),
+                    # all-MiniLM-L6-v2 has size 384
+                    vectors_config=VectorParams(size=384, distance=Distance.COSINE),
                 )
-                print(f"✅ Колекція {self.collection_name} успішно створена.")
+                print(f"✅ Collection {self.collection_name} initialized.")
         except Exception as e:
-            print(f"❌ Помилка при створенні колекції реєстру: {e}")
+            print(f"❌ Qdrant Connection Error: {e}")
 
     def register_tool(self, tool: BaseTool):
         """
@@ -64,9 +72,8 @@ class ToolRegistry:
                     )
                 ]
             )
-            print(f"🛠️ Інструмент '{tool.name}' зареєстровано.")
         except Exception as e:
-            print(f"❌ Помилка при реєстрації інструменту: {e}")
+            print(f"❌ Error registering tool {tool.name}: {e}")
 
     def find_tools_for_task(self, task_description: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """
@@ -83,13 +90,12 @@ class ToolRegistry:
             )
             return [res.payload for res in results]
         except Exception as e:
-            print(f"❌ Помилка при пошуку інструментів: {e}")
+            print(f"❌ Error searching tools: {e}")
             return []
 
     def get_tool_schema(self, tool_name: str) -> Optional[Dict[str, Any]]:
         """
         Шукає схему інструменту за його точною назвою.
-        Повертає формат, готовий для OpenAI/Groq API.
         """
         try:
             results, _ = self.client.scroll(
@@ -109,11 +115,11 @@ class ToolRegistry:
                 return results[0].payload.get("openai_format")
             return None
         except Exception as e:
-            print(f"❌ Помилка при отриманні схеми інструменту {tool_name}: {e}")
+            print(f"❌ Error getting tool schema {tool_name}: {e}")
             return None
 
     def search_tools(self, query: str, limit: int = 5):
-        """Шукає інструменти за описом (метод доданий для FastAPI бекенда)"""
+        """Шукає інструменти за описом"""
         try:
             embeddings = list(self.embedding_model.embed([query]))
             vector = [float(x) for x in embeddings[0]]
@@ -132,5 +138,5 @@ class ToolRegistry:
 
             return found_tools
         except Exception as e:
-            print(f"❌ Помилка пошуку інструментів для запиту '{query}': {e}")
+            print(f"❌ Error searching tools for query '{query}': {e}")
             return []

@@ -1,119 +1,85 @@
-import yaml
+import asyncio
+import json
+from enum import Enum
+from typing import List, Dict, Any
 from engine.react_loop import AgentEngine
+from engine.tool_generator import ToolGenerator
 from vector_db.tool_registry import ToolRegistry
+
+class AgentPhase(str, Enum):
+    GATHERING = "gathering"       # Phase 0: Requirement intake
+    BUILDING_ALPHA = "building"   # Phase 1: Build from existing skills
+    ALPHA_TESTING = "testing"     # Phase 1: Assisted testing
+    BUILDING_BETA = "beta"        # Phase 2: Custom tool generation
+    BETA_TESTING = "beta_testing" # Phase 2: Testing with new tools
+    RELEASING = "releasing"       # Phase 3: Docker + K8s + Widget
 
 class DagOrchestrator:
     """
-    Оркестратор для парсингу та виконання YAML пайплайнів (графів).
-    Використовує топологічне сортування для визначення порядку виконання.
+    Фазовий менеджер життєвого циклу агента.
+    Керує переходом між Alpha, Beta та Release стадіями.
     """
-    def __init__(self, agent_engine: AgentEngine, tool_registry: ToolRegistry):
+    def __init__(self, agent_engine: AgentEngine, tool_generator: ToolGenerator, tool_registry: ToolRegistry):
         self.engine = agent_engine
+        self.tool_generator = tool_generator
         self.tool_registry = tool_registry
 
-    def _topological_sort(self, nodes: list, edges: list) -> list:
-        """
-        Виконує топологічне сортування графа для визначення порядку виконання нод.
-        Повертає список ID нод у правильному порядку.
-        """
-        in_degree = {node['id']: 0 for node in nodes}
-        graph = {node['id']: [] for node in nodes}
-        
-        for edge in edges:
-            src = edge.get('source')
-            tgt = edge.get('target')
-            if src in graph and tgt in in_degree:
-                graph[src].append(tgt)
-                in_degree[tgt] += 1
-                
-        # Знаходимо ноди без вхідних ребер (стартові)
-        queue = [n_id for n_id, deg in in_degree.items() if deg == 0]
-        sorted_nodes = []
-        
-        while queue:
-            current = queue.pop(0)
-            sorted_nodes.append(current)
-            
-            for neighbor in graph[current]:
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-                    
-        if len(sorted_nodes) != len(nodes):
-            raise ValueError("Граф містить цикли або некоректні зв'язки. Топологічне сортування неможливе.")
-            
-        return sorted_nodes
+    async def emit_phase_event(self, job_id: str, phase: AgentPhase, data: dict = None):
+        """Повідомляє фронтенд про зміну фази через Kafka."""
+        payload = {
+            "task_id": job_id,
+            "step_type": "job_status",
+            "phase": phase.value,
+            "content": data or {}
+        }
+        self.engine._send_to_kafka(job_id, "job_status", payload)
 
-    async def execute_workflow(self, task_id: str, yaml_content: str):
-        """
-        Головний метод: парсить YAML і виконує ноди одна за одною.
-        """
-        try:
-            print(f"🔄 Починаю розбір графа для задачі {task_id}...")
-            # 1. Парсинг YAML
-            workflow = yaml.safe_load(yaml_content)
-            if not workflow or not isinstance(workflow, dict):
-                raise ValueError("Некоректний YAML формат.")
-                
-            nodes = workflow.get('nodes', [])
-            edges = workflow.get('edges', [])
-            
-            if not nodes:
-                print(f"⚠️ Граф порожній.")
-                return
-                
-            # Словник для швидкого доступу до даних ноди
-            nodes_dict = {n['id']: n for n in nodes}
-            
-            # 2. Визначення порядку виконання
-            execution_order = self._topological_sort(nodes, edges)
-            print(f"📋 Порядок виконання графа: {' -> '.join(execution_order)}")
-            
-            # 3. Виконання кожної ноди по черзі
-            for node_id in execution_order:
-                node_data = nodes_dict[node_id]
-                node_type = node_data.get('type', 'MAIN')
-                instruction = node_data.get('instruction', '')
-                tool_names = node_data.get('tools', [])
-                
-                print(f"▶️ Запуск ноди {node_id} (Тип: {node_type})")
-                
-                # Повідомляємо UI про початок виконання ноди
-                self.engine._send_to_kafka(task_id, step_type="node_started", content={"node_id": node_id}, status="processing")
-                
-                # Витягуємо схеми інструментів
-                schemas_list = []
-                for t_name in tool_names:
-                    schema = self.tool_registry.get_tool_schema(t_name)
-                    if schema:
-                        schemas_list.append(schema)
-                    else:
-                        print(f"⚠️ Схему для інструмента '{t_name}' не знайдено.")
+    async def run_alpha_phase(self, requirements: dict, job_id: str):
+        """Побудова та тестування Alpha-версії (лише існуючі навички)."""
+        await self.emit_phase_event(job_id, AgentPhase.BUILDING_ALPHA)
+        
+        # Симулюємо підготовку
+        await asyncio.sleep(2)
+        
+        # Запуск в основному рушії
+        prompt = requirements.get("task_summary", "Виконай задачу")
+        await self.emit_phase_event(job_id, AgentPhase.ALPHA_TESTING, {
+            "test_endpoint": f"/api/v1/widget/{job_id}",
+            "message": "Alpha agent ready for testing."
+        })
+        
+        # Це запускає фоновий процес виконання
+        asyncio.create_task(self.engine.run(task_id=job_id, prompt=prompt))
 
-                # Виконуємо ReAct цикл для цієї ноди
-                result = await self.engine.run(
-                    task_id=task_id,
-                    prompt=instruction,
-                    node_type=node_type,
-                    tools=schemas_list
-                )
-                
-                # Перевірка на помилки (наприклад, CRITIC завалив валідацію або внутрішня помилка)
-                if result and (result.startswith("Error") or "LIMIT REACHED" in result.upper()):
-                    print(f"❌ Зупинка графа: Нода {node_id} завершилась з помилкою.")
-                    # Відправляємо сигнал в Kafka про фейл пайплайну
-                    self.engine._send_to_kafka(task_id, "workflow_failed", f"Пайплайн зупинено на ноді {node_id}. Причина: {result}", status="failed")
-                    return
-                
-                # Повідомляємо UI про успішне завершення ноди
-                self.engine._send_to_kafka(task_id, step_type="node_finished", content={"node_id": node_id}, status="processing")
-                    
-            print(f"✅ Виконання графа для задачі {task_id} успішно завершено.")
-            self.engine._send_to_kafka(task_id, "workflow_completed", "Всі ноди виконані успішно.", status="completed")
-            
-        except yaml.YAMLError as ye:
-            print(f"❌ Помилка парсингу YAML: {ye}")
-            self.engine._send_to_kafka(task_id, "error", f"YAML Parser Error: {ye}", status="failed")
-        except Exception as e:
-            print(f"❌ Критична помилка оркестрації графа: {e}")
-            self.engine._send_to_kafka(task_id, "error", f"Orchestrator Error: {e}", status="failed")
+    async def run_beta_phase(self, feedback: str, job_id: str):
+        """Побудова Beta-версії (генерація кастомних інструментів)."""
+        await self.emit_phase_event(job_id, AgentPhase.BUILDING_BETA)
+        
+        # Генерація інструмента на основі фідбеку
+        tool_name = f"custom_tool_{job_id[:4]}"
+        registration_msg = await self.tool_generator.generate_and_register_tool(tool_name, feedback)
+        
+        await self.emit_phase_event(job_id, AgentPhase.BETA_TESTING, {
+            "new_tool": tool_name,
+            "status": registration_msg
+        })
+        
+        # Повторний запуск з новим інструментом
+        asyncio.create_task(self.engine.run(task_id=job_id, prompt=f"Виконай задачу, використовуючи {tool_name}: {feedback}"))
+
+    async def run_release_phase(self, job_id: str):
+        """Фінальний реліз (Docker + K8s + Widget Code)."""
+        await self.emit_phase_event(job_id, AgentPhase.RELEASING)
+        
+        # Симулюємо генерацію артефактів
+        await asyncio.sleep(3)
+        
+        artifacts = {
+            "api_key": f"nxs_live_{job_id[:8]}",
+            "api_endpoint": f"http://localhost:8000/api/v1/copilot/chat",
+            "iframe_code": f'<iframe src="http://localhost:8000/api/v1/widget/{job_id}" width="400" height="600"></iframe>',
+            "widget_script": f'<script src="http://localhost:8000/static/widget.js" data-agent="{job_id}"></script>'
+        }
+        
+        self.engine._send_to_kafka(job_id, "workflow_completed", artifacts, status="completed")
+        return artifacts

@@ -7,13 +7,13 @@
     GEMINI.md
     final_architecture.md
     index.html
-    main.py
-    package-lock.json
-    package.json
     postcss.config.js
     tailwind.config.js
     vite.config.js
     docker-compose.yml
+    main.py
+    package.json
+    package-lock.json
     tools/
         base_tool.py
         file_system.py
@@ -25,19 +25,19 @@
         tool_registry.py
     engine/
         consensus.py
+        graph_compiler.py
         copilot.py
         dag_orchestrator.py
-        graph_compiler.py
-        tool_generator.py
         react_loop.py
+        tool_generator.py
     workspace/
         custom_tools/
-            google_search_agent.py
-            search_agent.py
-            search_agent_v0.py
             custom_tool_v0.py
+            google_search_agent.py
             google_search_agent_v0.py
             http_request_sender_v0.py
+            search_agent.py
+            search_agent_v0.py
     backend/
         logger.py
         kafka_producer.py
@@ -50,26 +50,24 @@
         frontend-deployment.yaml
         frontend-service.yaml
     src/
-        App.jsx
         index.css
         main.jsx
+        App.jsx
         api/
             client.js
             services.js
         components/
-            editor/
-                MonacoWrapper.jsx
             flow/
                 FlowCanvas.jsx
-                NodePalette.jsx
                 nodes/
                     CriticNode.jsx
                     MainNode.jsx
                     SummaryNode.jsx
+                    UniversalAgentNode.jsx
             layout/
-                CopilotPanel.jsx
                 Sidebar.jsx
-                TopTabs.jsx
+                CopilotPanel.jsx
+                ProjectDashboard.jsx
         store/
             useStore.js
     logs/
@@ -227,12 +225,139 @@ Execute Phase 1 to Phase 5 sequentially. Confirm completion of each phase.
 
 ```
 
+**File: `postcss.config.js`**
+```javascript
+export default {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+}
+
+```
+
+**File: `tailwind.config.js`**
+```javascript
+/** @type {import('tailwindcss').Config} */
+export default {
+  content: [
+    "./index.html",
+    "./src/**/*.{js,ts,jsx,tsx}",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        background: '#0A0A0E',
+      }
+    },
+  },
+  plugins: [],
+}
+
+```
+
+**File: `vite.config.js`**
+```javascript
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+// https://vitejs.dev/config/
+export default defineConfig({
+  plugins: [react()],
+})
+
+```
+
+**File: `docker-compose.yml`**
+```yaml
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.9.0
+    container_name: qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: kafka
+    ports: 
+      - "9092:9092"
+    environment:
+      - KAFKA_NODE_ID=1
+      - KAFKA_PROCESS_ROLES=broker,controller
+      - KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+      - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  orchestrator-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: orchestrator-backend
+    ports:
+      - "8000:8000"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    volumes:
+      - .:/app
+
+  agent-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: agent-worker
+    depends_on:
+      kafka:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+    volumes:
+      - .:/app
+
+  nexus-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: nexus-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - orchestrator-backend
+
+volumes:
+  qdrant_storage:
+
+```
+
 **File: `main.py`**
 ```python
 import asyncio
 import json
 import os
 import signal
+import traceback
 from dotenv import load_dotenv
 from confluent_kafka import Consumer, Producer
 
@@ -298,38 +423,86 @@ async def main():
             task_id = payload.get("task_id", "unknown")
 
             if topic == 'copilot-requests':
-                response = await copilot.chat(
-                    message=payload.get("message", ""),
-                    active_file=payload.get("context_file", ""),
-                    file_content=payload.get("context_content", ""),
-                    history=payload.get("history", [])
-                )
-
-                if response.startswith("ACTION_TRIGGER_EXECUTION:"):
-                    task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
-                    
-                    confirm_text = (
-                        f"🚀 План затверджено! Починаю автономне виконання.\n\n"
-                        f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
-                        f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
+                try:
+                    response = await copilot.chat(
+                        message=payload.get("message", ""),
+                        active_file=payload.get("context_file", ""),
+                        file_content=payload.get("context_content", ""),
+                        history=payload.get("history", [])
                     )
-                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
+
+                    if response.startswith("ACTION_TRIGGER_EXECUTION:"):
+                        task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
+                        
+                        confirm_text = (
+                            f"🚀 План затверджено! Починаю автономне виконання.\n\n"
+                            f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
+                            f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
+                        )
+                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
+                        
+                        # Запуск автономного рушія у фоні
+                        asyncio.create_task(engine.run(task_id=task_id, prompt=task_desc))
+                    else:
+                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
                     
-                    # Запуск автономного рушія у фоні
-                    asyncio.create_task(engine.run(task_id=task_id, prompt=task_desc))
-                else:
-                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
-                
-                producer.flush()
+                    producer.flush()
+                except Exception as e:
+                    error_msg = f"❌ Внутрішня помилка воркера: {str(e)}"
+                    print(error_msg)
+                    traceback.print_exc()
+                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": error_msg}))
+                    producer.flush()
 
         except Exception as e:
-            print(f"❌ Помилка обробки повідомлення: {e}")
+            print(f"❌ Критична помилка циклу воркера: {e}")
+            await asyncio.sleep(1)
 
     consumer.close()
     print("👋 Воркер завершив роботу.")
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+```
+
+**File: `package.json`**
+```json
+{
+  "name": "nexus-ide",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "^4.6.0",
+    "axios": "^1.16.1",
+    "clsx": "^2.1.1",
+    "dompurify": "^3.4.5",
+    "js-yaml": "^4.1.0",
+    "lucide-react": "^0.453.0",
+    "marked": "^18.0.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "reactflow": "^11.11.4",
+    "tailwind-merge": "^2.5.4",
+    "zustand": "^4.5.5"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.3",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.14",
+    "vite": "^5.4.10"
+  }
+}
 
 ```
 
@@ -1366,6 +1539,9 @@ if __name__ == "__main__":
         "arm"
       ],
       "dev": true,
+      "libc": [
+        "glibc"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1380,6 +1556,9 @@ if __name__ == "__main__":
         "arm"
       ],
       "dev": true,
+      "libc": [
+        "musl"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1394,6 +1573,9 @@ if __name__ == "__main__":
         "arm64"
       ],
       "dev": true,
+      "libc": [
+        "glibc"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1408,6 +1590,9 @@ if __name__ == "__main__":
         "arm64"
       ],
       "dev": true,
+      "libc": [
+        "musl"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1422,6 +1607,9 @@ if __name__ == "__main__":
         "loong64"
       ],
       "dev": true,
+      "libc": [
+        "glibc"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1436,6 +1624,9 @@ if __name__ == "__main__":
         "loong64"
       ],
       "dev": true,
+      "libc": [
+        "musl"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1450,6 +1641,9 @@ if __name__ == "__main__":
         "ppc64"
       ],
       "dev": true,
+      "libc": [
+        "glibc"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1464,6 +1658,9 @@ if __name__ == "__main__":
         "ppc64"
       ],
       "dev": true,
+      "libc": [
+        "musl"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1478,6 +1675,9 @@ if __name__ == "__main__":
         "riscv64"
       ],
       "dev": true,
+      "libc": [
+        "glibc"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1492,6 +1692,9 @@ if __name__ == "__main__":
         "riscv64"
       ],
       "dev": true,
+      "libc": [
+        "musl"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -1506,6 +1709,9 @@ if __name__ == "__main__":
         "s390x"
       ],
       "dev": true,
+      "libc": [
+        "glibc"
+      ],
       "license": "MIT",
       "optional": true,
       "os": [
@@ -3950,172 +4156,6 @@ if __name__ == "__main__":
 
 ```
 
-**File: `package.json`**
-```json
-{
-  "name": "nexus-ide",
-  "private": true,
-  "version": "0.0.0",
-  "type": "module",
-  "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "lint": "eslint .",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "@monaco-editor/react": "^4.6.0",
-    "axios": "^1.16.1",
-    "clsx": "^2.1.1",
-    "dompurify": "^3.4.5",
-    "js-yaml": "^4.1.0",
-    "lucide-react": "^0.453.0",
-    "marked": "^18.0.4",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "reactflow": "^11.11.4",
-    "tailwind-merge": "^2.5.4",
-    "zustand": "^4.5.5"
-  },
-  "devDependencies": {
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.3",
-    "autoprefixer": "^10.4.20",
-    "postcss": "^8.4.47",
-    "tailwindcss": "^3.4.14",
-    "vite": "^5.4.10"
-  }
-}
-
-```
-
-**File: `postcss.config.js`**
-```javascript
-export default {
-  plugins: {
-    tailwindcss: {},
-    autoprefixer: {},
-  },
-}
-
-```
-
-**File: `tailwind.config.js`**
-```javascript
-/** @type {import('tailwindcss').Config} */
-export default {
-  content: [
-    "./index.html",
-    "./src/**/*.{js,ts,jsx,tsx}",
-  ],
-  theme: {
-    extend: {
-      colors: {
-        background: '#0A0A0E',
-      }
-    },
-  },
-  plugins: [],
-}
-
-```
-
-**File: `vite.config.js`**
-```javascript
-import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
-
-// https://vitejs.dev/config/
-export default defineConfig({
-  plugins: [react()],
-})
-
-```
-
-**File: `docker-compose.yml`**
-```yaml
-services:
-  qdrant:
-    image: qdrant/qdrant:v1.9.0
-    container_name: qdrant
-    ports:
-      - "6333:6333"
-    volumes:
-      - qdrant_storage:/qdrant/storage
-
-  kafka:
-    image: apache/kafka:3.7.0
-    container_name: kafka
-    ports: 
-      - "9092:9092"
-    environment:
-      - KAFKA_NODE_ID=1
-      - KAFKA_PROCESS_ROLES=broker,controller
-      - KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
-      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
-      - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
-      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
-      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
-      - KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
-      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
-      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
-    healthcheck:
-      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  orchestrator-backend:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-    container_name: orchestrator-backend
-    ports:
-      - "8000:8000"
-    depends_on:
-      kafka:
-        condition: service_healthy
-    environment:
-      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
-    volumes:
-      - .:/app
-
-  agent-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.worker
-    container_name: agent-worker
-    depends_on:
-      kafka:
-        condition: service_healthy
-      qdrant:
-        condition: service_started
-    env_file:
-      - .env
-    environment:
-      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
-      - QDRANT_HOST=qdrant
-      - QDRANT_PORT=6333
-    volumes:
-      - .:/app
-
-  nexus-frontend:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: nexus-frontend
-    ports:
-      - "80:80"
-    depends_on:
-      - orchestrator-backend
-
-volumes:
-  qdrant_storage:
-
-```
-
 **File: `tools/base_tool.py`**
 ```python
 from abc import ABC, abstractmethod
@@ -4717,6 +4757,106 @@ class ConsensusEngine:
 
 ```
 
+**File: `engine/graph_compiler.py`**
+```python
+import asyncio
+import json
+import yaml
+from typing import List, Dict, Any
+from groq import AsyncGroq
+from vector_db.tool_registry import ToolRegistry
+
+class GraphCompiler:
+    """
+    Генератор Графа виконання (Graph Compiler). 
+    Реалізує концепцію 'Зоопарк моделей' для синтезу оптимального плану.
+    """
+    def __init__(self, api_key: str, tool_registry: ToolRegistry):
+        self.client = AsyncGroq(api_key=api_key)
+        self.tool_registry = tool_registry
+        # Моделі для зоопарку
+        self.zoo_models = [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "mixtral-8x7b-32768"
+        ]
+        self.orchestrator_model = "llama-3.3-70b-versatile"
+
+    async def _get_model_plan(self, model: str, user_prompt: str) -> str:
+        """Отримує покроковий план від конкретної моделі."""
+        try:
+            response = await self.client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "Ти архітектор ШІ-систем. Запропонуй покроковий план вирішення задачі."},
+                    {"role": "user", "content": f"Задача: {user_prompt}"}
+                ],
+                max_tokens=1000
+            )
+            return f"--- План від {model} ---\n{response.choices[0].message.content}"
+        except Exception as e:
+            return f"Помилка моделі {model}: {str(e)}"
+
+    async def compile_graph(self, user_prompt: str) -> str:
+        """
+        Головний метод: Зоопарк -> Синтез -> YAML
+        """
+        print(f"🏗️ Починаю компіляцію графа для: {user_prompt[:50]}...")
+
+        # Крок 1: Паралельний запуск Зоопарку моделей
+        tasks = [self._get_model_plan(model, user_prompt) for model in self.zoo_models]
+        plans = await asyncio.gather(*tasks)
+        combined_plans = "\n\n".join(plans)
+
+        # Крок 2: Пошук інструментів у реєстрі
+        relevant_tools = self.tool_registry.find_tools_for_task(user_prompt)
+        tools_description = "\n".join([f"- {t['name']}: {t['description']}" for t in relevant_tools])
+
+        # Крок 3: Синтез фінального YAML Головним Оркестратором
+        synthesis_prompt = f"""
+Проаналізуй 3 плани від різних моделей та доступні інструменти. 
+Створи оптимальний граф виконання у форматі YAML.
+
+Доступні інструменти:
+{tools_description}
+
+Плани моделей:
+{combined_plans}
+
+ВИМОГИ ДО YAML:
+1. Використовуй строго вузли типів: MAIN, SUMMARY, ACTION_EXECUTOR, CRITIC.
+2. Кожен вузол має містити: id, type, instruction, tools (список назв).
+3. Структура:
+   name: pipeline_name
+   nodes:
+     - id: node_1
+       type: ACTION_EXECUTOR
+       instruction: "що зробити"
+       tools: ["назва_інструменту"]
+   edges:
+     - source: node_1
+       target: node_2
+
+Поверни ТІЛЬКИ чистий YAML.
+"""
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.orchestrator_model,
+                messages=[
+                    {"role": "system", "content": "Ти Головний Оркестратор. Твоя єдина задача - генерувати валідний YAML граф."},
+                    {"role": "user", "content": synthesis_prompt}
+                ],
+                temperature=0.1
+            )
+            yaml_content = response.choices[0].message.content
+            # Очищення від markdown-тегів, якщо вони є
+            yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
+            return yaml_content
+        except Exception as e:
+            return f"Error during synthesis: {str(e)}"
+
+```
+
 **File: `engine/copilot.py`**
 ```python
 import json
@@ -4929,229 +5069,6 @@ class DagOrchestrator:
 
 ```
 
-**File: `engine/graph_compiler.py`**
-```python
-import asyncio
-import json
-import yaml
-from typing import List, Dict, Any
-from groq import AsyncGroq
-from vector_db.tool_registry import ToolRegistry
-
-class GraphCompiler:
-    """
-    Генератор Графа виконання (Graph Compiler). 
-    Реалізує концепцію 'Зоопарк моделей' для синтезу оптимального плану.
-    """
-    def __init__(self, api_key: str, tool_registry: ToolRegistry):
-        self.client = AsyncGroq(api_key=api_key)
-        self.tool_registry = tool_registry
-        # Моделі для зоопарку
-        self.zoo_models = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768"
-        ]
-        self.orchestrator_model = "llama-3.3-70b-versatile"
-
-    async def _get_model_plan(self, model: str, user_prompt: str) -> str:
-        """Отримує покроковий план від конкретної моделі."""
-        try:
-            response = await self.client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "Ти архітектор ШІ-систем. Запропонуй покроковий план вирішення задачі."},
-                    {"role": "user", "content": f"Задача: {user_prompt}"}
-                ],
-                max_tokens=1000
-            )
-            return f"--- План від {model} ---\n{response.choices[0].message.content}"
-        except Exception as e:
-            return f"Помилка моделі {model}: {str(e)}"
-
-    async def compile_graph(self, user_prompt: str) -> str:
-        """
-        Головний метод: Зоопарк -> Синтез -> YAML
-        """
-        print(f"🏗️ Починаю компіляцію графа для: {user_prompt[:50]}...")
-
-        # Крок 1: Паралельний запуск Зоопарку моделей
-        tasks = [self._get_model_plan(model, user_prompt) for model in self.zoo_models]
-        plans = await asyncio.gather(*tasks)
-        combined_plans = "\n\n".join(plans)
-
-        # Крок 2: Пошук інструментів у реєстрі
-        relevant_tools = self.tool_registry.find_tools_for_task(user_prompt)
-        tools_description = "\n".join([f"- {t['name']}: {t['description']}" for t in relevant_tools])
-
-        # Крок 3: Синтез фінального YAML Головним Оркестратором
-        synthesis_prompt = f"""
-Проаналізуй 3 плани від різних моделей та доступні інструменти. 
-Створи оптимальний граф виконання у форматі YAML.
-
-Доступні інструменти:
-{tools_description}
-
-Плани моделей:
-{combined_plans}
-
-ВИМОГИ ДО YAML:
-1. Використовуй строго вузли типів: MAIN, SUMMARY, ACTION_EXECUTOR, CRITIC.
-2. Кожен вузол має містити: id, type, instruction, tools (список назв).
-3. Структура:
-   name: pipeline_name
-   nodes:
-     - id: node_1
-       type: ACTION_EXECUTOR
-       instruction: "що зробити"
-       tools: ["назва_інструменту"]
-   edges:
-     - source: node_1
-       target: node_2
-
-Поверни ТІЛЬКИ чистий YAML.
-"""
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.orchestrator_model,
-                messages=[
-                    {"role": "system", "content": "Ти Головний Оркестратор. Твоя єдина задача - генерувати валідний YAML граф."},
-                    {"role": "user", "content": synthesis_prompt}
-                ],
-                temperature=0.1
-            )
-            yaml_content = response.choices[0].message.content
-            # Очищення від markdown-тегів, якщо вони є
-            yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
-            return yaml_content
-        except Exception as e:
-            return f"Error during synthesis: {str(e)}"
-
-```
-
-**File: `engine/tool_generator.py`**
-```python
-import os
-import importlib.util
-import sys
-import json
-import traceback
-from groq import AsyncGroq
-from vector_db.tool_registry import ToolRegistry
-from tools.base_tool import BaseTool
-from typing import Any, List, Dict
-
-class ToolGenerator:
-    """
-    Агентний генератор інструментів.
-    Підтримує ітеративне виправлення помилок (Self-Correction), якщо згенерований код не працює.
-    """
-    def __init__(self, api_key: str, tool_registry: ToolRegistry):
-        self.client = AsyncGroq(api_key=api_key)
-        self.tool_registry = tool_registry
-        self.custom_tools_dir = os.path.abspath("./workspace/custom_tools")
-        self.model = "llama-3.3-70b-versatile"
-        
-        if not os.path.exists(self.custom_tools_dir):
-            os.makedirs(self.custom_tools_dir)
-        if self.custom_tools_dir not in sys.path:
-            sys.path.append(self.custom_tools_dir)
-
-    async def generate_and_register_tool(self, tool_name: str, task_description: str, max_retries: int = 3) -> str:
-        """
-        Генерує інструмент, намагаючись автоматично виправити помилки в коді до 3 разів.
-        """
-        # Жорстка перевірка на назву (захист від NoneType)
-        tool_name = (tool_name or "custom_tool").lower()
-        
-        print(f"🤖 [Генератор] Починаю створення інструмента: {tool_name}")
-        
-        system_prompt = f"""
-Ти Senior Python Developer. Напиши код для інструменту, що наслідує BaseTool.
-Інструмент: {tool_name}
-Задача: {task_description}
-
-ПРИКЛАД ПРАВИЛЬНОЇ ІНІЦІАЛІЗАЦІЇ:
-```python
-from tools.base_tool import BaseTool
-
-class MyTool(BaseTool):
-    def __init__(self):
-        schema = {{
-            "type": "object",
-            "properties": {{
-                "param": {{"type": "string", "description": "опис"}}
-            }},
-            "required": ["param"]
-        }}
-        super().__init__(
-            name="{tool_name}", 
-            description="Чіткий опис інструменту", 
-            parameters_schema=schema
-        )
-
-    async def execute(self, **kwargs):
-        return "результат"
-```
-
-СУВОРІ ПРАВИЛА:
-1. Використовуй ТІЛЬКИ вбудовані бібліотеки Python (urllib.request, json, re, os).
-2. КАТЕГОРИЧНО ЗАБОРОНЕНО сторонні ліби (requests, pandas тощо).
-3. Поверни ТІЛЬКИ чистий код без пояснень.
-"""
-        messages = [{"role": "system", "content": system_prompt}]
-        last_generated_code = ""
-
-        for attempt in range(max_retries):
-            try:
-                response = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=0.1
-                )
-                
-                code = response.choices[0].message.content.strip()
-                code = code.replace("```python", "").replace("```", "").strip()
-                last_generated_code = code
-
-                file_name = f"{tool_name}_v{attempt}.py"
-                file_path = os.path.join(self.custom_tools_dir, file_name)
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(code)
-
-                module_name = f"dynamic_tool_{tool_name}_{attempt}"
-                spec = importlib.util.spec_from_file_location(module_name, file_path)
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-
-                tool_class = None
-                for attr_name in dir(module):
-                    attr = getattr(module, attr_name)
-                    if (isinstance(attr, type) and issubclass(attr, BaseTool) and attr is not BaseTool):
-                        tool_class = attr
-                        break
-                
-                if not tool_class:
-                    raise ImportError("Клас не знайдено.")
-
-                tool_instance = tool_class()
-                self.tool_registry.register_tool(tool_instance)
-                print(f"✅ [Генератор] Інструмент {tool_name} успішно створено (Спроба {attempt+1})")
-                return f"Успішно зареєстровано інструмент {tool_name}."
-
-            except Exception as e:
-                error_detail = str(e)
-                print(f"⚠️ [Генератор] Спроба {attempt+1} невдала: {error_detail}")
-                messages.append({"role": "assistant", "content": last_generated_code})
-                messages.append({"role": "user", "content": f"Виправ помилку: {error_detail}. Надішли весь код знову."})
-                
-                if attempt == max_retries - 1:
-                    return f"❌ Помилка: {error_detail}"
-
-        return "❌ Невідома помилка."
-
-```
-
 **File: `engine/react_loop.py`**
 ```python
 import json
@@ -5327,103 +5244,127 @@ class AgentEngine:
 
 ```
 
-**File: `workspace/custom_tools/google_search_agent.py`**
+**File: `engine/tool_generator.py`**
 ```python
-from tools.base_tool import BaseTool
-import aiohttp
-import json
-
-class GoogleSearchAgent(BaseTool):
-    def __init__(self):
-        super().__init__()
-
-    async def execute(self, **kwargs):
-        query = kwargs.get('query')
-        if not query:
-            return None
-
-        async with aiohttp.ClientSession() as session:
-            params = {'q': query}
-            async with session.get('https://www.google.com/search', params=params) as response:
-                html = await response.text()
-                links = []
-                for line in html.split('\n'):
-                    if 'href' in line:
-                        link = line.split('href="')[1].split('"')[0]
-                        if link.startswith('/url?q='):
-                            link = link.split('/url?q=')[1].split('&sa=')[0]
-                            links.append(link)
-                            if len(links) == 3:
-                                break
-                curl_commands = [f'curl {link}' for link in links]
-                return curl_commands
-```
-
-**File: `workspace/custom_tools/search_agent.py`**
-```python
-from tools.base_tool import BaseTool
-import urllib.request
-import json
-import re
-
-class SearchAgent(BaseTool):
-    def __init__(self):
-        super().__init__()
-
-    async def execute(self, **kwargs):
-        query = kwargs.get('query')
-        if not query:
-            return []
-        
-        url = f"https://www.google.com/search?q={query}"
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        response = urllib.request.urlopen(req)
-        html = response.read().decode('utf-8')
-        
-        links = re.findall(r'<a href="([^"]+)"', html)
-        links = [link for link in links if link.startswith('http')]
-        links = links[:3]
-        
-        curl_commands = []
-        for link in links:
-            curl_command = f"curl -X GET '{link}'"
-            curl_commands.append(curl_command)
-        
-        return curl_commands
-```
-
-**File: `workspace/custom_tools/search_agent_v0.py`**
-```python
-from tools.base_tool import BaseTool
-import urllib.request
-import json
-import re
 import os
+import importlib.util
+import sys
+import json
+import traceback
+from groq import AsyncGroq
+from vector_db.tool_registry import ToolRegistry
+from tools.base_tool import BaseTool
+from typing import Any, List, Dict
 
-class SearchAgent(BaseTool):
+class ToolGenerator:
+    """
+    Агентний генератор інструментів.
+    Підтримує ітеративне виправлення помилок (Self-Correction), якщо згенерований код не працює.
+    """
+    def __init__(self, api_key: str, tool_registry: ToolRegistry):
+        self.client = AsyncGroq(api_key=api_key)
+        self.tool_registry = tool_registry
+        self.custom_tools_dir = os.path.abspath("./workspace/custom_tools")
+        self.model = "llama-3.3-70b-versatile"
+        
+        if not os.path.exists(self.custom_tools_dir):
+            os.makedirs(self.custom_tools_dir)
+        if self.custom_tools_dir not in sys.path:
+            sys.path.append(self.custom_tools_dir)
+
+    async def generate_and_register_tool(self, tool_name: str, task_description: str, max_retries: int = 3) -> str:
+        """
+        Генерує інструмент, намагаючись автоматично виправити помилки в коді до 3 разів.
+        """
+        # Жорстка перевірка на назву (захист від NoneType)
+        tool_name = (tool_name or "custom_tool").lower()
+        
+        print(f"🤖 [Генератор] Починаю створення інструмента: {tool_name}")
+        
+        system_prompt = f"""
+Ти Senior Python Developer. Напиши код для інструменту, що наслідує BaseTool.
+Інструмент: {tool_name}
+Задача: {task_description}
+
+ПРИКЛАД ПРАВИЛЬНОЇ ІНІЦІАЛІЗАЦІЇ:
+```python
+from tools.base_tool import BaseTool
+
+class MyTool(BaseTool):
     def __init__(self):
-        schema = {
+        schema = {{
             "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Пошуковий запит"}
-            },
-            "required": ["query"]
-        }
+            "properties": {{
+                "param": {{"type": "string", "description": "опис"}}
+            }},
+            "required": ["param"]
+        }}
         super().__init__(
-            name="search_agent", 
-            description="Агент для виконання пошукових запитів", 
+            name="{tool_name}", 
+            description="Чіткий опис інструменту", 
             parameters_schema=schema
         )
 
     async def execute(self, **kwargs):
-        query = kwargs.get("query")
-        url = f"https://www.google.com/search?q={query}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        response = urllib.request.urlopen(req)
-        html = response.read().decode("utf-8")
-        links = re.findall(r'<a href="([^"]+)"', html)
-        curl_links = [f"curl {link}" for link in links[:3]]
-        return "\n".join(curl_links)
+        return "результат"
+```
+
+СУВОРІ ПРАВИЛА:
+1. Використовуй ТІЛЬКИ вбудовані бібліотеки Python (urllib.request, json, re, os).
+2. КАТЕГОРИЧНО ЗАБОРОНЕНО сторонні ліби (requests, pandas тощо).
+3. Поверни ТІЛЬКИ чистий код без пояснень.
+"""
+        messages = [{"role": "system", "content": system_prompt}]
+        last_generated_code = ""
+
+        for attempt in range(max_retries):
+            try:
+                response = await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=0.1
+                )
+                
+                code = response.choices[0].message.content.strip()
+                code = code.replace("```python", "").replace("```", "").strip()
+                last_generated_code = code
+
+                file_name = f"{tool_name}_v{attempt}.py"
+                file_path = os.path.join(self.custom_tools_dir, file_name)
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(code)
+
+                module_name = f"dynamic_tool_{tool_name}_{attempt}"
+                spec = importlib.util.spec_from_file_location(module_name, file_path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+
+                tool_class = None
+                for attr_name in dir(module):
+                    attr = getattr(module, attr_name)
+                    if (isinstance(attr, type) and issubclass(attr, BaseTool) and attr is not BaseTool):
+                        tool_class = attr
+                        break
+                
+                if not tool_class:
+                    raise ImportError("Клас не знайдено.")
+
+                tool_instance = tool_class()
+                self.tool_registry.register_tool(tool_instance)
+                print(f"✅ [Генератор] Інструмент {tool_name} успішно створено (Спроба {attempt+1})")
+                return f"Успішно зареєстровано інструмент {tool_name}."
+
+            except Exception as e:
+                error_detail = str(e)
+                print(f"⚠️ [Генератор] Спроба {attempt+1} невдала: {error_detail}")
+                messages.append({"role": "assistant", "content": last_generated_code})
+                messages.append({"role": "user", "content": f"Виправ помилку: {error_detail}. Надішли весь код знову."})
+                
+                if attempt == max_retries - 1:
+                    return f"❌ Помилка: {error_detail}"
+
+        return "❌ Невідома помилка."
+
 ```
 
 **File: `workspace/custom_tools/custom_tool_v0.py`**
@@ -5454,6 +5395,38 @@ class CustomTool(BaseTool):
         req = urllib.request.Request(url, headers={"User-Agent": user_agent})
         response = urllib.request.urlopen(req)
         return response.read().decode("utf-8")
+```
+
+**File: `workspace/custom_tools/google_search_agent.py`**
+```python
+from tools.base_tool import BaseTool
+import aiohttp
+import json
+
+class GoogleSearchAgent(BaseTool):
+    def __init__(self):
+        super().__init__()
+
+    async def execute(self, **kwargs):
+        query = kwargs.get('query')
+        if not query:
+            return None
+
+        async with aiohttp.ClientSession() as session:
+            params = {'q': query}
+            async with session.get('https://www.google.com/search', params=params) as response:
+                html = await response.text()
+                links = []
+                for line in html.split('\n'):
+                    if 'href' in line:
+                        link = line.split('href="')[1].split('"')[0]
+                        if link.startswith('/url?q='):
+                            link = link.split('/url?q=')[1].split('&sa=')[0]
+                            links.append(link)
+                            if len(links) == 3:
+                                break
+                curl_commands = [f'curl {link}' for link in links]
+                return curl_commands
 ```
 
 **File: `workspace/custom_tools/google_search_agent_v0.py`**
@@ -5544,6 +5517,73 @@ class HttpRequestSender(BaseTool):
             return json.dumps({
                 "error": str(e)
             })
+```
+
+**File: `workspace/custom_tools/search_agent.py`**
+```python
+from tools.base_tool import BaseTool
+import urllib.request
+import json
+import re
+
+class SearchAgent(BaseTool):
+    def __init__(self):
+        super().__init__()
+
+    async def execute(self, **kwargs):
+        query = kwargs.get('query')
+        if not query:
+            return []
+        
+        url = f"https://www.google.com/search?q={query}"
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        response = urllib.request.urlopen(req)
+        html = response.read().decode('utf-8')
+        
+        links = re.findall(r'<a href="([^"]+)"', html)
+        links = [link for link in links if link.startswith('http')]
+        links = links[:3]
+        
+        curl_commands = []
+        for link in links:
+            curl_command = f"curl -X GET '{link}'"
+            curl_commands.append(curl_command)
+        
+        return curl_commands
+```
+
+**File: `workspace/custom_tools/search_agent_v0.py`**
+```python
+from tools.base_tool import BaseTool
+import urllib.request
+import json
+import re
+import os
+
+class SearchAgent(BaseTool):
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Пошуковий запит"}
+            },
+            "required": ["query"]
+        }
+        super().__init__(
+            name="search_agent", 
+            description="Агент для виконання пошукових запитів", 
+            parameters_schema=schema
+        )
+
+    async def execute(self, **kwargs):
+        query = kwargs.get("query")
+        url = f"https://www.google.com/search?q={query}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        response = urllib.request.urlopen(req)
+        html = response.read().decode("utf-8")
+        links = re.findall(r'<a href="([^"]+)"', html)
+        curl_links = [f"curl {link}" for link in links[:3]]
+        return "\n".join(curl_links)
 ```
 
 **File: `backend/logger.py`**
@@ -5739,11 +5779,14 @@ async def listen_to_agent_steps():
     
     try:
         while True:
-            msg = await asyncio.to_thread(consumer.poll, 0.5)
-            if msg is None or msg.error(): continue
-            
-            topic = msg.topic()
             try:
+                msg = await asyncio.to_thread(consumer.poll, 0.5)
+                if msg is None: continue
+                if msg.error(): 
+                    print(f"Kafka error in listener: {msg.error()}")
+                    continue
+                
+                topic = msg.topic()
                 payload = json.loads(msg.value().decode('utf-8'))
                 task_id = payload.get("task_id")
                 if not task_id: continue
@@ -5774,7 +5817,9 @@ async def listen_to_agent_steps():
                         WORKFLOW_STATUSES[task_id]["status"] = "failed"
                     
                     WORKFLOW_STATUSES[task_id]["logs"].append(payload)
-            except Exception: pass
+            except Exception as e:
+                print(f"Критична помилка в Kafka Listener: {e}")
+                await asyncio.sleep(1) # Захист від спаму помилками
     finally:
         consumer.close()
 
@@ -6024,64 +6069,6 @@ spec:
 
 ```
 
-**File: `src/App.jsx`**
-```text
-import React, { useEffect } from 'react'
-import Sidebar from './components/layout/Sidebar'
-import TopTabs from './components/layout/TopTabs'
-import CopilotPanel from './components/layout/CopilotPanel'
-import MonacoWrapper from './components/editor/MonacoWrapper'
-import useStore from './store/useStore'
-import FlowCanvas from './components/flow/FlowCanvas'
-import { clsx } from 'clsx'
-
-function App() {
-  const { activeTab, activeFilePath, notifications } = useStore()
-
-  return (
-    <div className="flex h-screen w-full overflow-hidden select-none grid-bg text-sm text-gray-300 relative">
-      <Sidebar />
-      <div className="flex-1 flex flex-col relative z-0">
-        <TopTabs />
-        <div className="flex-1 relative overflow-hidden">
-          {!activeFilePath ? (
-            <div className="absolute inset-0 flex items-center justify-center">
-               <span className="text-gray-500">Select a file from the workspace</span>
-            </div>
-          ) : activeTab === 'code' ? (
-            <div className="absolute inset-0 p-4">
-              <MonacoWrapper />
-            </div>
-          ) : (
-            <div className="absolute inset-0">
-               <FlowCanvas />
-            </div>
-          )}
-        </div>
-      </div>
-      <CopilotPanel />
-      
-      {/* Toast Notifications */}
-      <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-50 flex flex-col items-center space-y-2 pointer-events-none">
-        {notifications.map((n) => (
-          <div key={n.id} className={clsx(
-            "px-4 py-2 rounded-md shadow-lg font-mono text-xs text-white",
-            n.type === 'error' ? "bg-red-500/80 border border-red-400" :
-            n.type === 'success' ? "bg-green-500/80 border border-green-400" :
-            "bg-blue-500/80 border border-blue-400"
-          )}>
-             {n.message}
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-export default App
-
-```
-
 **File: `src/index.css`**
 ```css
 @tailwind base;
@@ -6139,6 +6126,83 @@ ReactDOM.createRoot(document.getElementById('root')).render(
     <App />
   </React.StrictMode>,
 )
+
+```
+
+**File: `src/App.jsx`**
+```text
+import React from 'react'
+import Sidebar from './components/layout/Sidebar'
+import CopilotPanel from './components/layout/CopilotPanel'
+import ProjectDashboard from './components/layout/ProjectDashboard'
+import useStore from './store/useStore'
+import FlowCanvas from './components/flow/FlowCanvas'
+import { clsx } from 'clsx'
+
+function App() {
+  const { notifications, activeProjectId } = useStore()
+
+  // If no project is active, show the Dashboard
+  if (!activeProjectId) {
+    return (
+      <div className="h-screen w-full select-none bg-[#0A0A0E] overflow-hidden">
+        <ProjectDashboard />
+        
+        {/* Toast Notifications */}
+        <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-50 flex flex-col items-center space-y-2 pointer-events-none">
+          {notifications.map((n) => (
+            <div key={n.id} className={clsx(
+              "px-4 py-2 rounded-md shadow-lg font-mono text-xs text-white",
+              n.type === 'error' ? "bg-red-500/80 border border-red-400" :
+              n.type === 'success' ? "bg-green-500/80 border border-green-400" :
+              "bg-blue-500/80 border border-blue-400"
+            )}>
+               {n.message}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // Workspace View
+  return (
+    <div className="flex h-screen w-full overflow-hidden select-none bg-[#0A0A0E] text-sm text-gray-300 relative">
+      {/* Sidebar - Fixed width w-64 */}
+      <aside className="w-64 shrink-0 flex flex-col border-r border-white/[0.05] z-10">
+        <Sidebar />
+      </aside>
+
+      {/* Main Content - Flexible flex-1 relative */}
+      <main className="flex-1 relative overflow-hidden bg-[#0A0A0E]">
+        <div className="absolute inset-0">
+          <FlowCanvas />
+        </div>
+      </main>
+
+      {/* CopilotPanel - Fixed width w-[340px] shrink-0 */}
+      <aside className="w-[340px] shrink-0 flex flex-col border-l border-white/[0.05] z-10">
+        <CopilotPanel />
+      </aside>
+      
+      {/* Toast Notifications */}
+      <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-50 flex flex-col items-center space-y-2 pointer-events-none">
+        {notifications?.map((n) => (
+          <div key={n.id} className={clsx(
+            "px-4 py-2 rounded-md shadow-lg font-mono text-xs text-white",
+            n.type === 'error' ? "bg-red-500/80 border border-red-400" :
+            n.type === 'success' ? "bg-green-500/80 border border-green-400" :
+            "bg-blue-500/80 border border-blue-400"
+          )}>
+             {n.message}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export default App
 
 ```
 
@@ -6227,247 +6291,67 @@ export const WorkflowAPI = {
 
 ```
 
-**File: `src/components/editor/MonacoWrapper.jsx`**
-```text
-import React, { useCallback, useRef } from 'react'
-import Editor from '@monaco-editor/react'
-import useStore from '../../store/useStore'
-
-const MonacoWrapper = () => {
-  const { activeFilePath, fileContent, setFileContentLocally, updateActiveFile, syncYamlToGraph } = useStore()
-  const timerRef = useRef(null)
-
-  const handleEditorChange = useCallback((value) => {
-    if (!activeFilePath) return;
-    
-    setFileContentLocally(value);
-    
-    if (timerRef.current) clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => {
-      updateActiveFile(value);
-      if (activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml')) {
-        syncYamlToGraph(value)
-      }
-    }, 1000)
-  }, [activeFilePath, setFileContentLocally, updateActiveFile, syncYamlToGraph])
-
-  if (!activeFilePath) return null;
-
-  const language = activeFilePath.endsWith('.py') ? 'python' : 
-                   (activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml')) ? 'yaml' : 
-                   activeFilePath.endsWith('.js') ? 'javascript' : 'plaintext'
-
-  return (
-    <div className="w-full h-full">
-      <Editor
-        height="100%"
-        language={language}
-        theme="vs-dark"
-        value={fileContent}
-        onChange={handleEditorChange}
-        options={{
-          minimap: { enabled: false },
-          fontSize: 14,
-          backgroundColor: '#0A0A0E',
-          padding: { top: 20 },
-          fontFamily: 'JetBrains Mono, Menlo, Monaco, Consolas, "Courier New", monospace',
-        }}
-        onMount={(editor, monaco) => {
-          monaco.editor.defineTheme('nexus-dark', {
-            base: 'vs-dark',
-            inherit: true,
-            rules: [],
-            colors: {
-              'editor.background': '#0A0A0E',
-            }
-          })
-          monaco.editor.setTheme('nexus-dark')
-          
-          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-             const value = editor.getValue()
-             updateActiveFile(value);
-             if (activeFilePath.endsWith('.yaml') || activeFilePath.endsWith('.yml')) {
-                syncYamlToGraph(value)
-             }
-          });
-        }}
-      />
-    </div>
-  )
-}
-
-export default MonacoWrapper
-
-```
-
 **File: `src/components/flow/FlowCanvas.jsx`**
 ```text
-import React, { useCallback, useRef } from 'react'
-import ReactFlow, { 
-  Background, 
-  Controls, 
-  Panel,
-  ReactFlowProvider
-} from 'reactflow'
-import 'reactflow/dist/style.css'
-import useStore from '../../store/useStore'
-import MainNode from './nodes/MainNode'
-import SummaryNode from './nodes/SummaryNode'
-import CriticNode from './nodes/CriticNode'
-import NodePalette from './NodePalette'
+import React, { useCallback, useRef } from 'react';
+import ReactFlow, { Background, ReactFlowProvider } from 'reactflow';
+import 'reactflow/dist/style.css';
+import useStore from '../../store/useStore';
+import UniversalAgentNode from './nodes/UniversalAgentNode';
 
 const nodeTypes = {
-  MAIN: MainNode,
-  SUMMARY: SummaryNode,
-  CRITIC: CriticNode,
-}
+  universal: UniversalAgentNode
+};
 
 const FlowCanvasInner = () => {
-  const reactFlowWrapper = useRef(null)
-  const { nodes, edges, onNodesChange, onEdgesChange, onConnect, addNode, activeFilePath, syncGraphToYaml, setFileContentLocally, updateActiveFile, executeWorkflow } = useStore()
+  const reactFlowWrapper = useRef(null);
 
-  const onDragOver = useCallback((event) => {
-    event.preventDefault()
-    event.dataTransfer.dropEffect = 'move'
-  }, [])
+  // ВИПРАВЛЕНО: Тепер беремо дані з об'єкта traceGraph
+  const nodes = useStore((state) => state.traceGraph?.nodes) || [];
+  const edges = useStore((state) => state.traceGraph?.edges) || [];
 
-  const onDrop = useCallback(
-    (event) => {
-      event.preventDefault()
+  const onNodesChange = useStore((state) => state.onNodesChange);
+  const onEdgesChange = useStore((state) => state.onEdgesChange);
 
-      const type = event.dataTransfer.getData('application/reactflow')
-      if (typeof type === 'undefined' || !type) return
+  const onNodeClick = useCallback((event, node) => {
+    useStore.getState().setSelectedNode(node.id);
+  }, []);
 
-      const reactFlowBounds = reactFlowWrapper.current.getBoundingClientRect()
-      const position = {
-        x: event.clientX - reactFlowBounds.left,
-        y: event.clientY - reactFlowBounds.top,
-      }
+  const onEdgeClick = useCallback((event, edge) => {
+    useStore.getState().setSelectedEdge(edge.id);
+  }, []);
 
-      const newNode = {
-        id: `node_${type.toLowerCase()}_${Math.random().toString(36).substring(7)}`,
-        type,
-        position,
-        data: { label: `${type}_AGENT`, instruction: 'New node instruction' },
-      }
-
-      addNode(newNode)
-    },
-    [addNode]
-  )
-
-  const handleSyncToYaml = useCallback(() => {
-    if (!activeFilePath) return;
-    const yaml = syncGraphToYaml()
-    setFileContentLocally(yaml)
-    updateActiveFile(yaml)
-  }, [syncGraphToYaml, setFileContentLocally, updateActiveFile, activeFilePath])
-
-  const handleRunFlow = useCallback(() => {
-    if (executeWorkflow) {
-       executeWorkflow();
-    }
-  }, [executeWorkflow])
+  const onPaneClick = useCallback(() => {
+    useStore.setState({ selectedNodeData: null, selectedEdgeData: null });
+  }, []);
 
   return (
     <div className="w-full h-full relative" ref={reactFlowWrapper}>
-      <div className="absolute inset-0 pointer-events-none flex items-center justify-center opacity-30 z-0">
-        <div className="w-[300px] h-[300px] rounded-full border border-white/[0.05] absolute"></div>
-        <div className="w-[500px] h-[500px] rounded-full border border-white/[0.05] absolute"></div>
-        <div className="w-[700px] h-[700px] rounded-full border border-white/[0.05] absolute"></div>
-      </div>
-
-      <NodePalette />
-
       <ReactFlow
         nodes={nodes}
         edges={edges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
-        onConnect={onConnect}
-        onDragOver={onDragOver}
-        onDrop={onDrop}
+        onNodeClick={onNodeClick}
+        onEdgeClick={onEdgeClick}
+        onPaneClick={onPaneClick}
         nodeTypes={nodeTypes}
         fitView
         className="z-10"
-        deleteKeyCode={['Backspace', 'Delete']}
       >
         <Background color="rgba(255,255,255,0.02)" gap={40} />
-        
-        <Panel position="top-right" className="m-4">
-          <div className="border rounded-lg p-1.5 flex space-x-2 shadow-2xl glass-panel border-white/[0.05]">
-            <button className="px-4 py-1.5 bg-white/[0.05] hover:bg-white/[0.1] text-white text-xs font-semibold rounded flex items-center transition-colors border border-white/[0.05]"
-                    onClick={handleSyncToYaml}>
-              Force Sync YAML
-            </button>
-            <button className="px-4 py-1.5 bg-[#10b981]/20 hover:bg-[#10b981]/40 text-[#10b981] text-xs font-semibold rounded flex items-center transition-colors border border-[#10b981]/30"
-                    onClick={handleRunFlow}>
-              <span className="mr-2">▶</span> Run Flow
-            </button>
-          </div>
-        </Panel>
       </ReactFlow>
     </div>
-  )
-}
+  );
+};
 
 const FlowCanvas = () => (
     <ReactFlowProvider>
         <FlowCanvasInner />
     </ReactFlowProvider>
-)
+);
 
-export default FlowCanvas
-
-```
-
-**File: `src/components/flow/NodePalette.jsx`**
-```text
-import React from 'react'
-
-const NodePalette = () => {
-  const onDragStart = (event, nodeType) => {
-    event.dataTransfer.setData('application/reactflow', nodeType)
-    event.dataTransfer.effectAllowed = 'move'
-  }
-
-  return (
-    <div className="absolute top-20 left-4 z-20 flex flex-col space-y-2 p-2 rounded-xl glass-panel shadow-2xl border-white/[0.05]">
-      <div className="text-gray-500 text-[10px] font-bold uppercase tracking-widest mb-1 text-center">Nodes</div>
-      
-      <div 
-        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#10b981]/50 transition-all flex items-center justify-center"
-        onDragStart={(event) => onDragStart(event, 'MAIN')} draggable
-      >
-        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#10b981] flex items-center justify-center">
-            <div className="w-3 h-3 bg-[#10b981] rounded-sm"></div>
-        </div>
-      </div>
-
-      <div 
-        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#eab308]/50 transition-all flex items-center justify-center"
-        onDragStart={(event) => onDragStart(event, 'SUMMARY')} draggable
-      >
-        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#eab308] flex items-center justify-center">
-             <div className="w-3 h-3 bg-[#eab308] rounded-sm"></div>
-        </div>
-      </div>
-
-      <div 
-        className="cursor-grab hover:bg-white/[0.05] p-2 rounded-lg border border-transparent hover:border-[#ef4444]/50 transition-all flex items-center justify-center"
-        onDragStart={(event) => onDragStart(event, 'CRITIC')} draggable
-      >
-        <div className="w-8 h-8 rounded-md bg-black/40 border border-[#ef4444] flex items-center justify-center">
-             <div className="w-3 h-3 bg-[#ef4444] rounded-sm"></div>
-        </div>
-      </div>
-
-    </div>
-  )
-}
-
-export default NodePalette
-
+export default FlowCanvas;
 ```
 
 **File: `src/components/flow/nodes/CriticNode.jsx`**
@@ -6592,6 +6476,253 @@ const SummaryNode = ({ data }) => {
 
 export default memo(SummaryNode);
 
+```
+
+**File: `src/components/flow/nodes/UniversalAgentNode.jsx`**
+```text
+import React, { memo } from 'react';
+import { Handle, Position } from 'reactflow';
+import { Activity, CheckCircle2, AlertCircle, Loader2, Server, Shield, BrainCircuit, Combine } from 'lucide-react';
+import { clsx } from 'clsx';
+
+// Налаштування стилів для різних ролей
+const roleConfig = {
+  ORCHESTRATOR: { color: 'text-blue-400', border: 'border-blue-500/50', bg: 'bg-blue-500/10', icon: BrainCircuit },
+  EXECUTOR: { color: 'text-emerald-400', border: 'border-emerald-500/50', bg: 'bg-emerald-500/10', icon: Server },
+  VALIDATOR: { color: 'text-red-400', border: 'border-red-500/50', bg: 'bg-red-500/10', icon: Shield },
+  SYNTHESIZER: { color: 'text-purple-400', border: 'border-purple-500/50', bg: 'bg-purple-500/10', icon: Combine },
+  DEFAULT: { color: 'text-gray-400', border: 'border-gray-500/50', bg: 'bg-gray-500/10', icon: Activity }
+};
+
+// Налаштування статусів
+const statusConfig = {
+  completed: { icon: CheckCircle2, color: 'text-emerald-400' },
+  failed: { icon: AlertCircle, color: 'text-red-400' },
+  processing: { icon: Loader2, color: 'text-amber-400', spin: true },
+  idle: { icon: Activity, color: 'text-gray-600' }
+};
+
+const UniversalAgentNode = ({ data, selected }) => {
+  const role = data?.meta?.role || 'DEFAULT';
+  const status = data?.status || 'idle';
+
+  const { color: roleColor, border: roleBorder, bg: roleBg, icon: RoleIcon } = roleConfig[role] || roleConfig.DEFAULT;
+  const StatusIcon = statusConfig[status]?.icon || statusConfig.idle.icon;
+  const statusIconColor = statusConfig[status]?.color || statusConfig.idle.color;
+  const isSpinning = statusConfig[status]?.spin || false;
+
+  return (
+    <div className={clsx(
+      "rounded-xl p-4 transition-all duration-300 w-[260px] backdrop-blur-md bg-[#0f0f14]/90",
+      "border", selected ? `border-white shadow-[0_0_20px_rgba(255,255,255,0.15)]` : roleBorder
+    )}>
+      {/* Точка входу зверху */}
+      <Handle type="target" position={Position.Top} className="w-2 h-2 !bg-gray-500 border-none" />
+
+      {/* Заголовок */}
+      <div className="flex justify-between items-start mb-3">
+        <div className="flex items-center space-x-2">
+          <div className={clsx("p-1.5 rounded-lg", roleBg)}>
+            <RoleIcon className={clsx("w-4 h-4", roleColor)} />
+          </div>
+          <div>
+            <div className={clsx("text-[10px] font-bold uppercase tracking-widest", roleColor)}>
+              {role}
+            </div>
+            <div className="text-gray-200 text-xs font-semibold truncate max-w-[140px]">
+              {data.label}
+            </div>
+          </div>
+        </div>
+
+        {/* Індикатор статусу */}
+        <div title={`Status: ${status}`}>
+          <StatusIcon className={clsx("w-4 h-4", statusIconColor, isSpinning && "animate-spin")} />
+        </div>
+      </div>
+
+      {/* Тіло з мета-даними */}
+      <div className="bg-black/40 rounded border border-white/5 p-2 space-y-1.5 text-[11px] font-mono">
+        <div className="flex justify-between">
+          <span className="text-gray-500">Model:</span>
+          <span className="text-gray-300 truncate max-w-[120px]">{data?.meta?.model || 'N/A'}</span>
+        </div>
+        <div className="flex justify-between">
+          <span className="text-gray-500">Tokens:</span>
+          <span className="text-gray-300">{data?.meta?.tokens_used || 0}</span>
+        </div>
+      </div>
+
+      {/* Точка виходу знизу */}
+      <Handle type="source" position={Position.Bottom} className="w-2 h-2 !bg-gray-500 border-none" />
+    </div>
+  );
+};
+
+export default memo(UniversalAgentNode);
+```
+
+**File: `src/components/layout/Sidebar.jsx`**
+```text
+import React from 'react'
+import { Activity, Terminal, Info, Brain, Database, AlertTriangle, ThumbsUp, ThumbsDown, MessageSquare, ChevronLeft, Plus, Home } from 'lucide-react'
+import useStore from '../../store/useStore'
+
+const Sidebar = () => {
+  const { selectedNodeData, selectedEdgeData, createNewAnalysis, closeProject } = useStore()
+
+  return (
+    <div className="h-full flex flex-col glass-panel overflow-hidden">
+      {/* Brand / Logo Area */}
+      <div className="p-6 border-b border-white/[0.05] shrink-0 bg-black/20 relative">
+        <button 
+          onClick={closeProject}
+          className="flex items-center text-gray-500 hover:text-white transition-colors mb-3 group text-[10px] font-bold uppercase tracking-widest"
+        >
+          <Home className="w-3 h-3 mr-2 transition-all" />
+          Projects
+        </button>
+        <div className="flex items-center justify-between">
+          <div className="text-white font-bold tracking-widest flex items-center">
+            <span className="w-2 h-2 rounded-full bg-[#3b82f6] shadow-[0_0_10px_#3b82f6] mr-3 animate-pulse"></span>
+            XAI INSPECTOR
+          </div>
+          <button 
+            onClick={createNewAnalysis}
+            className="p-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 border border-emerald-500/20 transition-all shadow-[0_0_10px_rgba(16,185,129,0.1)]"
+            title="New Analysis"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content Area */}
+      <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
+
+        {/* ЯКЩО ВИБРАНА НОДА (АГЕНТ) */}
+        {selectedNodeData ? (
+          <div className="space-y-5 animate-in fade-in slide-in-from-left-4 duration-300">
+            {/* Header */}
+            <div>
+              <div className="text-[10px] uppercase tracking-widest text-blue-400 mb-1 font-bold">
+                {selectedNodeData.role} AGENT
+              </div>
+              <div className="text-xl font-bold text-white mb-2">{selectedNodeData.id}</div>
+              <div className="flex space-x-2 text-[10px] font-mono">
+                <span className="bg-white/5 border border-white/10 px-2 py-1 rounded text-gray-300">
+                  Model: {selectedNodeData.model}
+                </span>
+                <span className="bg-white/5 border border-white/10 px-2 py-1 rounded text-gray-300">
+                  Time: {selectedNodeData.execution_time}
+                </span>
+              </div>
+            </div>
+
+            {/* Reasoning */}
+            <div>
+              <div className="text-gray-400 mb-2 flex items-center text-xs uppercase tracking-wider font-bold">
+                <Brain className="w-3.5 h-3.5 mr-2 text-purple-400" /> Reasoning (Хід думок)
+              </div>
+              <div className="text-gray-300 bg-purple-500/10 p-3 rounded-lg border border-purple-500/20 text-sm leading-relaxed">
+                {selectedNodeData.reasoning || 'No reasoning available.'}
+              </div>
+            </div>
+
+            {/* Logs */}
+            <div>
+              <div className="text-gray-400 mb-2 flex items-center text-xs uppercase tracking-wider font-bold">
+                <Terminal className="w-3.5 h-3.5 mr-2 text-emerald-400" /> Execution Logs
+              </div>
+              <div className="text-gray-400 bg-black/60 p-3 rounded-lg border border-white/5 whitespace-pre-wrap leading-relaxed font-mono text-[11px]">
+                {selectedNodeData.logs?.join('\n') || "No execution logs."}
+              </div>
+            </div>
+
+            {/* HUMAN FEEDBACK SECTION */}
+            <div className="pt-4 border-t border-white/10">
+              <div className="text-[10px] text-gray-500 mb-3 uppercase tracking-widest font-bold flex items-center">
+                <AlertTriangle className="w-3 h-3 mr-1.5" /> Оцінка експерта (Feedback)
+              </div>
+
+              <div className="space-y-2.5">
+                <label className="flex items-center space-x-3 text-sm text-gray-300 cursor-pointer group">
+                  <input type="checkbox" className="w-4 h-4 rounded border-white/20 bg-black text-emerald-500 focus:ring-0 focus:ring-offset-0" />
+                  <span className="group-hover:text-white transition-colors">Логіка побудована правильно</span>
+                </label>
+
+                <label className="flex items-center space-x-3 text-sm text-gray-300 cursor-pointer group">
+                  <input type="checkbox" className="w-4 h-4 rounded border-white/20 bg-black text-red-500 focus:ring-0 focus:ring-offset-0" />
+                  <span className="text-red-400 group-hover:text-red-300 transition-colors">Галюцинація / Підробка фактів</span>
+                </label>
+
+                <label className="flex items-center space-x-3 text-sm text-gray-300 cursor-pointer group">
+                  <input type="checkbox" className="w-4 h-4 rounded border-white/20 bg-black text-amber-500 focus:ring-0 focus:ring-offset-0" />
+                  <span className="text-amber-400 group-hover:text-amber-300 transition-colors">Неефективне використання інструменту</span>
+                </label>
+              </div>
+
+              <div className="flex space-x-2 mt-4">
+                <button className="flex-1 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg text-xs font-bold flex items-center justify-center transition-all">
+                  <ThumbsUp className="w-3.5 h-3.5 mr-1.5" /> Approve
+                </button>
+                <button className="flex-1 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20 rounded-lg text-xs font-bold flex items-center justify-center transition-all">
+                  <ThumbsDown className="w-3.5 h-3.5 mr-1.5" /> Reject
+                </button>
+              </div>
+
+              <button className="w-full mt-2 py-2 bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 rounded-lg text-xs font-bold flex items-center justify-center transition-all">
+                <MessageSquare className="w-3.5 h-3.5 mr-1.5" /> Додати коментар для LLM
+              </button>
+            </div>
+          </div>
+        )
+
+        /* ЯКЩО ВИБРАНО РЕБРО (ШИНУ ДАНИХ) */
+        : selectedEdgeData ? (
+          <div className="space-y-5 animate-in fade-in slide-in-from-left-4 duration-300">
+             <div>
+              <div className="text-[10px] uppercase tracking-widest text-amber-400 mb-1 font-bold">
+                DATA BUS INTERCEPT
+              </div>
+              <div className="text-lg font-bold text-white mb-2">Передача контексту</div>
+              <div className="flex space-x-2 text-[10px] font-mono">
+                <span className="bg-white/5 border border-white/10 px-2 py-1 rounded text-gray-300">
+                  Type: {selectedEdgeData.payload_type || 'Unknown'}
+                </span>
+                <span className="bg-white/5 border border-white/10 px-2 py-1 rounded text-gray-300">
+                  Size: {selectedEdgeData.size || '0 B'}
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-gray-400 mb-2 flex items-center text-xs uppercase tracking-wider font-bold">
+                <Database className="w-3.5 h-3.5 mr-2 text-blue-400" /> Payload (Вміст)
+              </div>
+              <div className="text-gray-300 bg-[#0A0A0E] p-3 rounded-lg border border-white/10 font-mono text-xs leading-relaxed break-all">
+                {selectedEdgeData.content || 'Empty payload'}
+              </div>
+            </div>
+          </div>
+        )
+
+        /* ПУСТИЙ СТАН */
+        : (
+          <div className="flex flex-col items-center justify-center h-full text-center p-4 opacity-50">
+            <div className="w-16 h-16 rounded-2xl border-2 border-dashed border-white/20 flex items-center justify-center mb-4">
+              <Activity className="w-8 h-8 text-gray-400" />
+            </div>
+            <p className="text-gray-300 text-sm font-bold mb-1">Інспектор очікує</p>
+            <p className="text-gray-500 text-xs">Клікніть на агента (ноду) або шину даних (лінію), щоб перевірити логіку AI.</p>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default Sidebar
 ```
 
 **File: `src/components/layout/CopilotPanel.jsx`**
@@ -6746,127 +6877,88 @@ export default CopilotPanel
 
 ```
 
-**File: `src/components/layout/Sidebar.jsx`**
+**File: `src/components/layout/ProjectDashboard.jsx`**
 ```text
-import React, { useEffect } from 'react'
-import { Folder, FileText, Plus, Trash2 } from 'lucide-react'
-import useStore from '../../store/useStore'
-import { clsx } from 'clsx'
+import React from 'react';
+import { Plus, Folder, Clock, ChevronRight } from 'lucide-react';
+import useStore from '../../store/useStore';
 
-const Sidebar = () => {
-  const { activeTab, setActiveTab, tree, activeFilePath, setActiveFile, createFile, deleteFile, fetchWorkspace } = useStore()
+const ProjectDashboard = () => {
+  const { projects, createProject, selectProject } = useStore();
 
-  useEffect(() => {
-    fetchWorkspace()
-  }, [fetchWorkspace])
+  const handleCreateProject = () => {
+    const name = prompt('Enter project name:', `XAI Project #${projects.length + 1}`);
+    if (name) {
+      createProject(name);
+    }
+  };
 
-  const renderFileTree = (nodes, currentPath = '') => {
-    return nodes.map(item => {
-      const itemPath = currentPath ? `${currentPath}/${item.name}` : item.name;
-      
-      return (
-        <div key={itemPath} className="pl-4">
-          {item.type === 'dir' || item.type === 'folder' ? (
-            <div className="group mt-2 mb-1">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center text-gray-400">
-                  <Folder className="w-4 h-4 mr-2 text-gray-500" />
-                  {item.name}
-                </div>
-                <div className="hidden group-hover:flex items-center space-x-1 pr-2">
-                  <button onClick={() => createFile(prompt('New file name:'), false)} className="text-gray-500 hover:text-white"><Plus className="w-3 h-3" /></button>
-                  <button onClick={() => deleteFile(itemPath)} className="text-gray-500 hover:text-red-400"><Trash2 className="w-3 h-3" /></button>
-                </div>
-              </div>
-              <div className="border-l border-white/[0.05] ml-2">
-                 {renderFileTree(item.children || [], itemPath)}
-              </div>
+  return (
+    <div className="min-h-screen w-full bg-[#0A0A0E] text-gray-300 p-12 overflow-y-auto">
+      <div className="max-w-6xl mx-auto">
+        {/* Header */}
+        <div className="mb-12">
+          <h1 className="text-4xl font-bold text-white mb-2 tracking-tight">NEXUS XAI IDE</h1>
+          <p className="text-gray-500 font-mono text-sm tracking-widest uppercase">Select or create a workspace to begin trace analysis</p>
+        </div>
+
+        {/* Project Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {/* Create New Project Card */}
+          <div 
+            onClick={handleCreateProject}
+            className="group cursor-pointer border border-dashed border-white/10 rounded-2xl p-8 flex flex-col items-center justify-center space-y-4 hover:border-emerald-500/50 hover:bg-emerald-500/[0.02] transition-all duration-300 min-h-[220px]"
+          >
+            <div className="w-12 h-12 rounded-full bg-white/[0.03] border border-white/10 flex items-center justify-center group-hover:scale-110 group-hover:bg-emerald-500/10 group-hover:border-emerald-500/50 transition-all duration-300">
+              <Plus className="w-6 h-6 text-gray-400 group-hover:text-emerald-400" />
             </div>
-          ) : (
+            <div className="text-center">
+              <div className="text-white font-semibold mb-1">Create New Project</div>
+              <p className="text-gray-500 text-xs font-mono uppercase tracking-widest">Initialize fresh environment</p>
+            </div>
+          </div>
+
+          {/* Existing Projects */}
+          {projects?.map((project) => (
             <div 
-              onClick={() => setActiveFile(itemPath)}
-              className={clsx(
-                "flex items-center justify-between group cursor-pointer py-1 px-2 rounded-md transition-colors -ml-2",
-                activeFilePath === itemPath ? "bg-white/[0.05] text-white" : "text-gray-500 hover:text-white"
-              )}
+              key={project.id}
+              onClick={() => selectProject(project.id)}
+              className="group cursor-pointer glass-panel border border-white/[0.05] rounded-2xl p-8 hover:border-blue-500/30 hover:bg-white/[0.04] transition-all duration-300 flex flex-col justify-between min-h-[220px]"
             >
-              <div className="flex items-center">
-                <FileText className="w-4 h-4 mr-2 text-gray-600" />
-                {item.name}
+              <div className="flex justify-between items-start mb-6">
+                <div className="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center">
+                  <Folder className="w-5 h-5 text-blue-400" />
+                </div>
+                <ChevronRight className="w-5 h-5 text-gray-700 group-hover:text-blue-400 group-hover:translate-x-1 transition-all" />
               </div>
-              <button onClick={(e) => { e.stopPropagation(); deleteFile(itemPath); }} className="hidden group-hover:block text-gray-500 hover:text-red-400 pr-2">
-                <Trash2 className="w-3 h-3" />
-              </button>
+              
+              <div>
+                <h3 className="text-xl font-bold text-white mb-4 group-hover:text-blue-100 transition-colors">{project.name}</h3>
+                
+                <div className="flex items-center space-x-4 text-[10px] font-mono uppercase tracking-widest text-gray-500 border-t border-white/[0.05] pt-4">
+                  <div className="flex items-center">
+                    <Clock className="w-3 h-3 mr-1.5" />
+                    {new Date(project.createdAt).toLocaleDateString()}
+                  </div>
+                  <div className="flex items-center">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 shadow-[0_0_8px_#10b981]"></span>
+                    Active
+                  </div>
+                </div>
+              </div>
             </div>
-          )}
-        </div>
-      )
-    })
-  }
-
-  return (
-    <div className="w-64 flex flex-col border-r z-10 glass-panel border-white/[0.05]">
-      {/* Brand / Logo Area */}
-      <div className="p-6 border-b border-white/[0.05]">
-        <div className="text-white font-semibold tracking-wide flex items-center">
-          <span className="w-2 h-2 rounded-full bg-[#ef4444] shadow-[0_0_8px_#ef4444] mr-3 animate-pulse"></span>
-          NEXUS IDE
+          ))}
         </div>
       </div>
 
-      {/* Project Files */}
-      <div className="p-4 flex-1 overflow-y-auto">
-        <div className="flex items-center justify-between mb-4">
-          <div className="text-gray-500 text-[10px] font-bold uppercase tracking-widest">Workspace</div>
-          <button onClick={() => createFile(prompt('New root folder name:'), true)} className="text-gray-500 hover:text-white">
-            <Plus className="w-3 h-3" />
-          </button>
-        </div>
-        <div className="space-y-1 font-mono text-[13px] -ml-4">
-          {renderFileTree(tree)}
-        </div>
-      </div>
+      {/* Background Glow */}
+      <div className="fixed top-0 right-0 w-[500px] h-[500px] bg-blue-500/5 rounded-full blur-[120px] pointer-events-none -z-10"></div>
+      <div className="fixed bottom-0 left-0 w-[400px] h-[400px] bg-emerald-500/5 rounded-full blur-[100px] pointer-events-none -z-10"></div>
     </div>
-  )
-}
+  );
+};
 
-export default Sidebar
-
-```
-
-**File: `src/components/layout/TopTabs.jsx`**
-```text
-import React from 'react'
-import useStore from '../../store/useStore'
-import { clsx } from 'clsx'
-
-const TopTabs = () => {
-  const { activeTab, setActiveTab, activeFilePath } = useStore()
-  
-  const fileName = activeFilePath ? activeFilePath.split('/').pop() : null;
-
-  return (
-    <div className="flex border-b border-white/[0.05] text-[13px] z-20 glass-panel">
-      {fileName ? (
-        <div 
-          onClick={() => setActiveTab(activeTab === 'graph' ? 'code' : 'graph')}
-          className={clsx(
-            "px-6 py-4 cursor-pointer flex items-center font-mono border-b-2 transition-all",
-            "border-[#10b981] text-white bg-white/[0.02]"
-          )}
-        >
-          <span className="text-green-400 mr-2 text-lg leading-none">󰛠</span> {fileName} ({activeTab.toUpperCase()})
-        </div>
-      ) : (
-        <div className="px-6 py-4 flex items-center font-mono text-gray-500">
-          No file selected
-        </div>
-      )}
-    </div>
-  )
-}
-
-export default TopTabs
+export default ProjectDashboard;
 
 ```
 
@@ -6879,6 +6971,41 @@ import { WorkspaceAPI, CopilotAPI, WorkflowAPI } from '../api/services'
 
 const useStore = create((set, get) => ({
   // UI State
+     projects: [],
+  activeProjectId: null,
+
+  createProject: (name) => {
+    const newProject = {
+      id: `proj-${Date.now()}`,
+      name: name || `XAI Project #${(get().projects || []).length + 1}`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    set((state) => ({
+      projects: [...(state.projects || []), newProject]
+    }));
+
+    get().selectProject(newProject.id);
+  },
+
+  selectProject: (id) => {
+    set({
+      activeProjectId: id,
+      executionStatus: 'idle',
+      nodes: [],
+      edges: [],
+      selectedNodeData: null,
+      messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті.' }],
+      isThinking: false,
+      pollIntervalId: null,
+      activeAnalysisId: null
+    });
+  },
+
+  closeProject: () => {
+    set({ activeProjectId: null });
+  },
   activeTab: 'graph',
   setActiveTab: (tab) => set({ activeTab: tab }),
 
@@ -6903,7 +7030,7 @@ const useStore = create((set, get) => ({
       set({ tree: tree || [] });
     } catch (e) {
       console.error("Failed to fetch workspace", e);
-      set({ tree: [] }); // Graceful degradation
+      set({ tree: [] }); 
     }
   },
 
@@ -7105,10 +7232,11 @@ const useStore = create((set, get) => ({
           model: node.model_config?.model || 'gemini-2.5-flash',
           instruction: node.instruction || ''
         },
+        tools: node.tools || []
       }))
 
       const newEdges = (data.edges || []).map((edge, index) => ({
-        id: `e-${edge.source}-${edge.target}-${index}`,
+        id: `e-\${edge.source}-\${edge.target}-\${index}`,
         source: edge.source,
         target: edge.target,
         animated: true,
@@ -7128,6 +7256,7 @@ const useStore = create((set, get) => ({
       type: n.type,
       position: n.position,
       instruction: n.data.instruction,
+      tools: n.tools || [],
       model_config: {
         model: n.data.model
       }
