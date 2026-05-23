@@ -191,6 +191,10 @@ const useStore = create((set, get) => ({
   isThinking: false,
 
   sendMessage: async (text) => {
+    // Зберігаємо історію до додавання нового повідомлення
+    const currentMessages = get().messages;
+    const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
+
     set((state) => ({ 
       messages: [...state.messages, { role: 'user', text }],
       isThinking: true 
@@ -198,7 +202,8 @@ const useStore = create((set, get) => ({
 
     try {
       const { activeFilePath, fileContent } = get();
-      const response = await CopilotAPI.chat(text, activeFilePath || "", fileContent);
+      // Передаємо history 4-м аргументом!
+      const response = await CopilotAPI.chat(text, activeFilePath || "", fileContent, history);
       set((state) => ({
         messages: [...state.messages, { role: 'model', text: response.text || response }],
         isThinking: false

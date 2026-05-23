@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import signal
+import traceback
 from dotenv import load_dotenv
 from confluent_kafka import Consumer, Producer
 
@@ -67,32 +68,40 @@ async def main():
             task_id = payload.get("task_id", "unknown")
 
             if topic == 'copilot-requests':
-                response = await copilot.chat(
-                    message=payload.get("message", ""),
-                    active_file=payload.get("context_file", ""),
-                    file_content=payload.get("context_content", ""),
-                    history=payload.get("history", [])
-                )
-
-                if response.startswith("ACTION_TRIGGER_EXECUTION:"):
-                    task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
-                    
-                    confirm_text = (
-                        f"🚀 План затверджено! Починаю автономне виконання.\n\n"
-                        f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
-                        f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
+                try:
+                    response = await copilot.chat(
+                        message=payload.get("message", ""),
+                        active_file=payload.get("context_file", ""),
+                        file_content=payload.get("context_content", ""),
+                        history=payload.get("history", [])
                     )
-                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
+
+                    if response.startswith("ACTION_TRIGGER_EXECUTION:"):
+                        task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
+                        
+                        confirm_text = (
+                            f"🚀 План затверджено! Починаю автономне виконання.\n\n"
+                            f"**Спостерігайте за 'Дзеркалом Свідомості' на графі.**\n"
+                            f"Widget API: `http://localhost:8000/api/v1/widget/{task_id}`"
+                        )
+                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": confirm_text}))
+                        
+                        # Запуск автономного рушія у фоні
+                        asyncio.create_task(engine.run(task_id=task_id, prompt=task_desc))
+                    else:
+                        producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
                     
-                    # Запуск автономного рушія у фоні
-                    asyncio.create_task(engine.run(task_id=task_id, prompt=task_desc))
-                else:
-                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": response}))
-                
-                producer.flush()
+                    producer.flush()
+                except Exception as e:
+                    error_msg = f"❌ Внутрішня помилка воркера: {str(e)}"
+                    print(error_msg)
+                    traceback.print_exc()
+                    producer.produce('copilot-responses', key=task_id, value=json.dumps({"task_id": task_id, "response": error_msg}))
+                    producer.flush()
 
         except Exception as e:
-            print(f"❌ Помилка обробки повідомлення: {e}")
+            print(f"❌ Критична помилка циклу воркера: {e}")
+            await asyncio.sleep(1)
 
     consumer.close()
     print("👋 Воркер завершив роботу.")

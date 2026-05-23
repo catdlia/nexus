@@ -23,7 +23,7 @@ from backend.models import WorkflowExecute, ChatRequest
 CONFIG_DIR = "./backend/configs"
 WORKSPACE_DIR = "./backend/workspace"
 
-WORKFLOW_STATUSES = {} # job_id -> {status, active_nodes, logs, yaml}
+WORKFLOW_STATUSES = {} # job_id -> {status, active_nodes, logs}
 COPILOT_EVENTS: Dict[str, asyncio.Event] = {}
 COPILOT_RESPONSES: Dict[str, str] = {}
 
@@ -48,11 +48,14 @@ async def listen_to_agent_steps():
     
     try:
         while True:
-            msg = await asyncio.to_thread(consumer.poll, 0.5)
-            if msg is None or msg.error(): continue
-            
-            topic = msg.topic()
             try:
+                msg = await asyncio.to_thread(consumer.poll, 0.5)
+                if msg is None: continue
+                if msg.error(): 
+                    print(f"Kafka error in listener: {msg.error()}")
+                    continue
+                
+                topic = msg.topic()
                 payload = json.loads(msg.value().decode('utf-8'))
                 task_id = payload.get("task_id")
                 if not task_id: continue
@@ -63,7 +66,7 @@ async def listen_to_agent_steps():
                 
                 elif topic == 'agent-steps':
                     if task_id not in WORKFLOW_STATUSES:
-                        WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id, "yaml": ""}
+                        WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id}
                     
                     step_type = payload.get("step_type")
                     content = payload.get("content")
@@ -83,7 +86,9 @@ async def listen_to_agent_steps():
                         WORKFLOW_STATUSES[task_id]["status"] = "failed"
                     
                     WORKFLOW_STATUSES[task_id]["logs"].append(payload)
-            except Exception: pass
+            except Exception as e:
+                print(f"Критична помилка в Kafka Listener: {e}")
+                await asyncio.sleep(1) # Захист від спаму помилками
     finally:
         consumer.close()
 
@@ -122,72 +127,87 @@ async def update_file(p: dict):
 async def copilot_chat(data: ChatRequest):
     rid = str(uuid.uuid4())
     COPILOT_EVENTS[rid] = asyncio.Event()
-    kafka_producer.produce("copilot-requests", key=rid, value=json.dumps({"task_id": rid, "message": data.message, "context_file": data.context_file, "context_content": data.context_content, "history": []}))
+    
+    payload = {
+        "task_id": rid, 
+        "message": data.message, 
+        "context_file": data.context_file, 
+        "context_content": data.context_content, 
+        "history": data.history
+    }
+    
+    kafka_producer.produce("copilot-requests", key=rid, value=json.dumps(payload).encode('utf-8'))
     kafka_producer.flush()
+    
     try:
-        await asyncio.wait_for(COPILOT_EVENTS[rid].wait(), timeout=60.0)
-        return {"text": COPILOT_RESPONSES.pop(rid)}
-    except: raise HTTPException(status_code=504)
-
-@app.post("/api/v1/workflow/execute")
-async def execute_workflow(data: WorkflowExecute):
-    jid = f"job-{uuid.uuid4().hex[:8]}"
-    with open(get_safe_path(data.config_path), "r") as f: yaml_c = f.read()
-    kafka_producer.produce("workflow-execute-requests", key=jid, value=json.dumps({"task_id": jid, "yaml_content": yaml_c}))
-    kafka_producer.flush()
-    WORKFLOW_STATUSES[jid] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": jid, "yaml": yaml_c}
-    return {"job_id": jid}
+        # Збільшуємо таймаут до 3-х хвилин, бо моделі треба час на генерацію коду
+        await asyncio.wait_for(COPILOT_EVENTS[rid].wait(), timeout=180.0)
+        return {"text": COPILOT_RESPONSES.pop(rid, "Без відповіді")}
+    except Exception as e:
+        COPILOT_EVENTS.pop(rid, None)
+        raise HTTPException(status_code=504, detail="Таймаут очікування від AI")
 
 @app.get("/api/v1/workflow/status/{job_id}")
 async def get_status(job_id: str): return WORKFLOW_STATUSES.get(job_id, {"status": "pending"})
 
-# --- XAI Graph API (NEW) ---
+# --- XAI Graph API (Graph as a Mirror) ---
 @app.get("/api/v1/workflow/graph/{job_id}")
 async def get_xai_graph(job_id: str):
+    """
+    Будує граф динамічно на основі логів Kafka (Graph as a Mirror).
+    НЕ використовує статичний YAML.
+    """
     if job_id not in WORKFLOW_STATUSES:
         raise HTTPException(status_code=404, detail="Workflow not found")
     
     job_data = WORKFLOW_STATUSES[job_id]
-    try:
-        parsed_yaml = yaml.safe_load(job_data["yaml"]) or {"nodes": [], "edges": []}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse YAML: {e}")
-
-    nodes = parsed_yaml.get("nodes", [])
-    edges = parsed_yaml.get("edges", [])
-
-    # Підготовка словника нод з метаданими
+    
     nodes_map = {}
-    finished_nodes = set()
-    for node in nodes:
-        node_id = node["id"]
-        nodes_map[node_id] = {
-            "id": node_id,
-            "type": node.get("type", "UNKNOWN"),
-            "status": "pending",
-            "meta": {
-                "models": ["llama-3.3-70b-versatile"],
-                "reasoning": "",
-                "summary": "",
-                "logs": []
-            }
-        }
-
-    # Агрегація логів
+    edges = []
+    
     current_node_id = None
+    last_node_id = None
+
     for log in job_data["logs"]:
         step_type = log.get("step_type")
         content = log.get("content")
 
         if step_type == "node_started":
-            current_node_id = content.get("node_id") if isinstance(content, dict) else None
+            node_id = content.get("node_id") if isinstance(content, dict) else str(uuid.uuid4())
+            label = content.get("label", "Крок") if isinstance(content, dict) else "Крок"
+            
+            # Створюємо нову ноду
+            nodes_map[node_id] = {
+                "id": node_id,
+                "type": "ACTION_EXECUTOR",
+                "data": {"label": label},
+                "status": "processing",
+                "meta": {
+                    "models": ["llama-3.3-70b-versatile"],
+                    "reasoning": "",
+                    "summary": "",
+                    "logs": []
+                }
+            }
+            
+            # Зв'язуємо з попередньою нодою, якщо вона є
+            if last_node_id:
+                edges.append({
+                    "id": f"e-{last_node_id}-{node_id}",
+                    "source": last_node_id,
+                    "target": node_id,
+                    "animated": True
+                })
+                
+            current_node_id = node_id
+
         elif step_type == "node_finished":
-            node_id = content.get("node_id") if isinstance(content, dict) else None
-            if node_id:
-                finished_nodes.add(node_id)
+            if current_node_id and current_node_id in nodes_map:
+                nodes_map[current_node_id]["status"] = "completed"
+                last_node_id = current_node_id
             current_node_id = None
-        
-        if current_node_id and current_node_id in nodes_map:
+            
+        elif current_node_id and current_node_id in nodes_map:
             target_meta = nodes_map[current_node_id]["meta"]
             if step_type == "thought":
                 target_meta["reasoning"] += f"{content}\n"
@@ -196,14 +216,6 @@ async def get_xai_graph(job_id: str):
                 target_meta["logs"].append(f"[{step_type.upper()}] {log_entry}")
             elif step_type == "final_answer":
                 target_meta["summary"] = str(content)
-
-    # Оновлення статусів
-    active_nodes = job_data.get("active_nodes", [])
-    for n_id, node in nodes_map.items():
-        if n_id in active_nodes:
-            node["status"] = "processing"
-        elif n_id in finished_nodes:
-            node["status"] = "completed"
 
     return {
         "nodes": list(nodes_map.values()),
@@ -241,19 +253,6 @@ async def get_widget(job_id: str):
         </script>
     </div>
     """
-
-@app.post("/api/v1/widget/{job_id}/chat")
-async def widget_chat(job_id: str, data: dict):
-    if job_id not in WORKFLOW_STATUSES: raise HTTPException(status_code=404)
-    original_yaml = WORKFLOW_STATUSES[job_id]["yaml"]
-    parsed = yaml.safe_load(original_yaml)
-    for node in parsed.get("nodes", []):
-        if node.get("type") == "MAIN": node["instruction"] = data["message"]
-    new_yaml = yaml.dump(parsed)
-    new_jid = f"widget-{uuid.uuid4().hex[:6]}"
-    kafka_producer.produce("workflow-execute-requests", key=new_jid, value=json.dumps({"task_id": new_jid, "yaml_content": new_yaml}).encode('utf-8'))
-    kafka_producer.flush()
-    return {"detail": "Завдання запущено. Агент опрацьовує ваш запит."}
 
 if __name__ == "__main__":
     import uvicorn

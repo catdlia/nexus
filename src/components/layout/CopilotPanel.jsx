@@ -1,11 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Send } from 'lucide-react'
+import { Send, Copy, Check, PlayCircle } from 'lucide-react'
 import useStore from '../../store/useStore'
 import { clsx } from 'clsx'
+import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 
 const CopilotPanel = () => {
-  const { messages, sendMessage, isThinking } = useStore()
+  const { messages, sendMessage, isThinking, syncYamlToGraph } = useStore()
   const [input, setInput] = useState('')
+  const [copiedId, setCopiedId] = useState(null)
   const historyRef = useRef(null)
 
   useEffect(() => {
@@ -27,6 +30,19 @@ const CopilotPanel = () => {
     }
   }
 
+  const copyToClipboard = (text, id) => {
+    navigator.clipboard.writeText(text)
+    setCopiedId(id)
+    setTimeout(() => setCopiedId(null), 2000)
+  }
+
+  const extractAndApplyYaml = (text) => {
+    const match = text.match(/```yaml\s*([\s\S]*?)\s*```/)
+    if (match && match[1]) {
+      syncYamlToGraph(match[1])
+    }
+  }
+
   return (
     <div className="w-[340px] flex flex-col border-l z-20 shadow-[-10px_0_30px_rgba(0,0,0,0.5)] glass-panel border-white/[0.05]">
       {/* Agent Header */}
@@ -45,20 +61,45 @@ const CopilotPanel = () => {
       </div>
 
       {/* Chat History */}
-      <div ref={historyRef} className="flex-1 overflow-y-auto p-6 space-y-6">
-        {messages.map((msg, idx) => (
-          <div key={idx} className={clsx("flex flex-col", msg.role === 'user' ? "items-end" : "items-start")}>
-            <div className={clsx("text-[10px] text-gray-500 mb-1", msg.role === 'user' ? "pr-1" : "pl-1")}>
-              {msg.role === 'user' ? 'YOU' : 'COPILOT'}
+      <div ref={historyRef} className="flex-1 overflow-y-auto p-4 space-y-6 scrollbar-thin scrollbar-thumb-white/10">
+        {messages.map((msg, idx) => {
+          const hasYaml = msg.role === 'model' && msg.text.includes('```yaml')
+          return (
+            <div key={idx} className={clsx("flex flex-col group", msg.role === 'user' ? "items-end" : "items-start")}>
+              <div className={clsx("flex items-center space-x-2 text-[10px] text-gray-500 mb-1", msg.role === 'user' ? "flex-row-reverse space-x-reverse pr-1" : "pl-1")}>
+                <span>{msg.role === 'user' ? 'YOU' : 'COPILOT'}</span>
+                {msg.role === 'model' && (
+                  <button 
+                    onClick={() => copyToClipboard(msg.text, idx)}
+                    className="opacity-0 group-hover:opacity-100 transition-opacity p-1 hover:text-[#3b82f6]"
+                  >
+                    {copiedId === idx ? <Check className="w-3 h-3 text-green-500" /> : <Copy className="w-3 h-3" />}
+                  </button>
+                )}
+              </div>
+              <div className={clsx(
+                "max-w-[95%] rounded-xl p-3.5 text-[13px] shadow-lg backdrop-blur-md border markdown-body",
+                msg.role === 'user' ? "bg-white/[0.05] border-white/10 text-white rounded-tr-sm" : "bg-[#3b82f6]/10 border-[#3b82f6]/20 text-blue-50 rounded-tl-sm"
+              )}>
+                <div 
+                  dangerouslySetInnerHTML={{ 
+                    __html: DOMPurify.sanitize(marked.parse(msg.text)) 
+                  }} 
+                />
+                
+                {hasYaml && (
+                  <button 
+                    onClick={() => extractAndApplyYaml(msg.text)}
+                    className="mt-4 w-full flex items-center justify-center space-x-2 bg-[#3b82f6]/20 hover:bg-[#3b82f6]/40 border border-[#3b82f6]/30 py-2 px-3 rounded-lg text-[11px] font-bold text-[#3b82f6] transition-all group/btn"
+                  >
+                    <PlayCircle className="w-4 h-4 group-hover/btn:scale-110 transition-transform" />
+                    <span>➡️ Застосувати Граф на Canvas</span>
+                  </button>
+                )}
+              </div>
             </div>
-            <div className={clsx(
-              "max-w-[90%] rounded-xl p-3.5 text-[13px] leading-relaxed shadow-lg backdrop-blur-md border",
-              msg.role === 'user' ? "bg-white/[0.05] border-white/10 text-white rounded-tr-sm" : "bg-[#3b82f6]/10 border-[#3b82f6]/20 text-blue-50 rounded-tl-sm"
-            )}>
-              {msg.text}
-            </div>
-          </div>
-        ))}
+          )
+        })}
         {isThinking && (
           <div className="flex items-start">
             <div className="bg-[#3b82f6]/10 border border-[#3b82f6]/20 rounded-xl rounded-tl-sm p-3 flex space-x-1.5">
@@ -78,7 +119,7 @@ const CopilotPanel = () => {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask copilot to generate a node..."
+            placeholder="Запитайте щось або попросіть згенерувати агентний граф..."
             className="bg-transparent border-none outline-none text-white text-[13px] flex-1 placeholder-gray-600 p-3 resize-none font-sans"
           ></textarea>
           <button 
@@ -90,6 +131,15 @@ const CopilotPanel = () => {
           </button>
         </div>
       </div>
+      
+      <style>{`
+        .markdown-body h1, .markdown-body h2, .markdown-body h3 { font-weight: bold; margin-bottom: 0.5rem; color: #fff; }
+        .markdown-body p { margin-bottom: 0.75rem; line-height: 1.6; }
+        .markdown-body pre { background: rgba(0,0,0,0.3); padding: 0.75rem; border-radius: 0.5rem; border: 1px solid rgba(255,255,255,0.1); overflow-x: auto; margin-bottom: 0.75rem; }
+        .markdown-body code { font-family: monospace; color: #60a5fa; }
+        .markdown-body ul, .markdown-body ol { margin-left: 1.25rem; margin-bottom: 0.75rem; list-style-type: disc; }
+        .markdown-body strong { color: #fff; font-weight: 800; }
+      `}</style>
     </div>
   )
 }
