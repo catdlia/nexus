@@ -6,7 +6,7 @@ const ProjectDashboard = () => {
   const { projects, createProject, selectProject } = useStore();
 
   const handleCreateProject = () => {
-    const name = prompt('Enter project name:', `XAI Project #${projects.length + 1}`);
+    const name = prompt('Enter project name:', `XAI Project #${(projects || []).length + 1}`);
     if (name) {
       createProject(name);
     }

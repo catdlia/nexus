@@ -5,26 +5,27 @@ import useStore from '../../store/useStore';
 import UniversalAgentNode from './nodes/UniversalAgentNode';
 
 const nodeTypes = {
-  universal: UniversalAgentNode
+  customNode: UniversalAgentNode,
 };
 
 const FlowCanvasInner = () => {
   const reactFlowWrapper = useRef(null);
 
-  // ВИПРАВЛЕНО: Тепер беремо дані з об'єкта traceGraph
-  const nodes = useStore((state) => state.traceGraph?.nodes) || [];
-  const edges = useStore((state) => state.traceGraph?.edges) || [];
-
+  const nodes = useStore((state) => state.nodes) || [];
+  const edges = useStore((state) => state.edges) || [];
   const onNodesChange = useStore((state) => state.onNodesChange);
   const onEdgesChange = useStore((state) => state.onEdgesChange);
 
+  const setSelectedNode = useStore((state) => state.setSelectedNode);
+  const setSelectedEdge = useStore((state) => state.setSelectedEdge);
+
   const onNodeClick = useCallback((event, node) => {
-    useStore.getState().setSelectedNode(node.id);
-  }, []);
+    if (typeof setSelectedNode === 'function') setSelectedNode(node.id);
+  }, [setSelectedNode]);
 
   const onEdgeClick = useCallback((event, edge) => {
-    useStore.getState().setSelectedEdge(edge.id);
-  }, []);
+    if (typeof setSelectedEdge === 'function') setSelectedEdge(edge.id);
+  }, [setSelectedEdge]);
 
   const onPaneClick = useCallback(() => {
     useStore.setState({ selectedNodeData: null, selectedEdgeData: null });
