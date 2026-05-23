@@ -2,6 +2,7 @@ import json
 import time
 import asyncio
 import os
+import re
 from typing import List, Dict, Any
 from groq import AsyncGroq
 from tools.base_tool import BaseTool
