@@ -25,6 +25,7 @@
         web_search.py
         file_system.py
         python_executor.py
+        http_request.py
     vector_db/
         memory.py
         tool_registry.py
@@ -364,6 +365,7 @@ from vector_db.tool_registry import ToolRegistry
 from tools.web_search import WebSearchTool
 from tools.file_system import FileSystemTool
 from tools.python_executor import PythonExecutorTool
+from tools.http_request import HttpTool
 from engine.react_loop import AgentEngine
 from engine.graph_compiler import GraphCompiler
 
@@ -385,22 +387,33 @@ async def main():
     qdrant_host = os.getenv("QDRANT_HOST", "localhost")
     qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
     
-    # Спільна пам'ять
     memory = QdrantMemory(host=qdrant_host, port=qdrant_port)
     
-    # Реєстр інструментів
+    # 1. Ініціалізуємо всі доступні інструменти
+    tools_dict = {
+        "web_search": WebSearchTool(),
+        "file_system": FileSystemTool(),
+        "python_executor": PythonExecutorTool(),
+        "http_request": HttpTool()
+    }
+    
     tool_registry = ToolRegistry(host=qdrant_host, port=qdrant_port)
-    tool_registry.register_tool(WebSearchTool())
-    tool_registry.register_tool(FileSystemTool())
-    tool_registry.register_tool(PythonExecutorTool())
+    # Реєструємо інструменти в Qdrant
+    for tool_name, tool_instance in tools_dict.items():
+        tool_registry.register_tool(tool_instance)
 
     api_key = os.getenv("GROQ_API_KEY")
     compiler = GraphCompiler(api_key=api_key, tool_registry=tool_registry)
     
-    # Передаємо memory в Engine для збереження контексту
-    engine = AgentEngine(api_key=api_key, kafka_producer=producer, memory=memory)
+    # 2. Передаємо словник реальних інструментів у рушій
+    engine = AgentEngine(
+        api_key=api_key, 
+        kafka_producer=producer, 
+        memory=memory, 
+        available_tools=tools_dict
+    )
 
-    print("🚀 NEXUS Core Worker запущено! (Context Sharing Enabled)")
+    print("🚀 NEXUS Core Worker запущено! (Real Tool Execution Enabled)")
 
     run = True
     def stop(s, f): nonlocal run; run = False
@@ -421,11 +434,23 @@ async def main():
                 producer.flush()
 
             elif topic == 'node-execution-requests':
+                node_type = data.get("node_type", "MAIN")
+                requested_tool_names = data.get("tools", []) # Наприклад: ["web_search", "http_request"]
+                
+                # 3. Витягуємо JSON-схеми запрошених інструментів з реєстру
+                schemas_list = []
+                for t_name in requested_tool_names:
+                    schema = tool_registry.get_tool_schema(t_name)
+                    if schema:
+                        schemas_list.append(schema)
+                    else:
+                        print(f"⚠️ Попередження: Схему для інструмента '{t_name}' не знайдено в реєстрі.")
+
                 await engine.run(
                     task_id=task_id,
                     prompt=data.get("prompt"),
-                    node_type=data.get("node_type", "MAIN"),
-                    tools=data.get("tools", [])
+                    node_type=node_type,
+                    tools=schemas_list # Передаємо готові схеми для LLM
                 )
     finally:
         consumer.close()
@@ -4988,6 +5013,84 @@ class PythonExecutorTool(BaseTool):
 
 ```
 
+**File: `tools/http_request.py`**
+```python
+import urllib.request
+import urllib.parse
+import json
+from tools.base_tool import BaseTool
+from typing import Any
+
+class HttpTool(BaseTool):
+    """
+    Інструмент для виконання HTTP-запитів до зовнішніх API.
+    """
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Повний URL для запиту"
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST"],
+                    "description": "HTTP метод"
+                },
+                "headers": {
+                    "type": "object",
+                    "description": "Словник заголовків (опціонально)",
+                    "additionalProperties": {"type": "string"}
+                },
+                "body": {
+                    "type": "object",
+                    "description": "JSON тіло запиту (опціонально, зазвичай для POST)",
+                    "additionalProperties": True
+                }
+            },
+            "required": ["url", "method"]
+        }
+        super().__init__(
+            name="http_request",
+            description="Виконує HTTP GET або POST запити. Дозволяє взаємодіяти зі сторонніми сервісами та API.",
+            parameters_schema=schema
+        )
+
+    async def execute(self, url: str, method: str, headers: dict = None, body: dict = None) -> str:
+        try:
+            req_headers = headers or {}
+            
+            # Якщо є тіло, конвертуємо в байти і додаємо заголовок Content-Type
+            data = None
+            if body and method.upper() == "POST":
+                data = json.dumps(body).encode('utf-8')
+                if "Content-Type" not in req_headers:
+                    req_headers["Content-Type"] = "application/json"
+
+            req = urllib.request.Request(
+                url=url, 
+                data=data, 
+                headers=req_headers, 
+                method=method.upper()
+            )
+
+            with urllib.request.urlopen(req, timeout=10) as response:
+                status = response.getcode()
+                content = response.read().decode('utf-8')
+                return f"Status: {status}\nResponse:\n{content}"
+
+        except urllib.error.HTTPError as e:
+            # Перехоплюємо помилки HTTP (404, 500 тощо), щоб агент міг їх прочитати
+            error_content = e.read().decode('utf-8', errors='ignore')
+            return f"HTTP Error {e.code}: {e.reason}\nDetails:\n{error_content}"
+        except urllib.error.URLError as e:
+            return f"Помилка з'єднання: {e.reason}"
+        except Exception as e:
+            return f"Непередбачена помилка під час HTTP-запиту: {str(e)}"
+
+```
+
 **File: `vector_db/memory.py`**
 ```python
 from qdrant_client import QdrantClient
@@ -5097,7 +5200,7 @@ from qdrant_client.http import models
 from fastembed import TextEmbedding
 from tools.base_tool import BaseTool
 import uuid
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 class ToolRegistry:
     """
@@ -5122,7 +5225,6 @@ class ToolRegistry:
                     collection_name=self.collection_name,
                     vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE),
                 )
-                print(f"✅ Колекція {self.collection_name} створена.")
         except Exception as e:
             print(f"❌ Помилка при створенні колекції реєстру: {e}")
 
@@ -5172,6 +5274,33 @@ class ToolRegistry:
             print(f"❌ Помилка при пошуку інструментів: {e}")
             return []
 
+    def get_tool_schema(self, tool_name: str) -> Optional[Dict[str, Any]]:
+        """
+        Шукає схему інструменту за його точною назвою.
+        Повертає формат, готовий для OpenAI/Groq API.
+        """
+        try:
+            results, _ = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key="name", 
+                            match=models.MatchValue(value=tool_name)
+                        )
+                    ]
+                ),
+                limit=1
+            )
+            
+            if results:
+                # Повертаємо підготовлений openai_format (з type: function)
+                return results[0].payload.get("openai_format")
+            return None
+        except Exception as e:
+            print(f"❌ Помилка при отриманні схеми інструменту {tool_name}: {e}")
+            return None
+
 ```
 
 **File: `engine/react_loop.py`**
@@ -5186,18 +5315,19 @@ from vector_db.memory import QdrantMemory
 
 class AgentEngine:
     """
-    Оновлений Agent Engine з підтримкою контексту між нодами.
+    Оновлений Agent Engine з реальною підтримкою виконання інструментів.
     """
-    def __init__(self, api_key: str, kafka_producer: Producer, memory: QdrantMemory):
+    def __init__(self, api_key: str, kafka_producer: Producer, memory: QdrantMemory, available_tools: Dict[str, BaseTool]):
         self.client = AsyncGroq(api_key=api_key)
         self.producer = kafka_producer
         self.memory = memory
+        self.available_tools = available_tools
         self.topic_logs = "agent-steps"
         self.model = "llama-3.3-70b-versatile"
         
         self.node_prompts = {
             "MAIN": "Ти головний координатор. Керуй потоком та аналізуй загальний прогрес.",
-            "ACTION_EXECUTOR": "Ти виконавець. Використовуй інструменти (Python, файли) для реалізації задачі.",
+            "ACTION_EXECUTOR": "Ти виконавець. Використовуй інструменти (Python, файли, HTTP) для реалізації задачі.",
             "CRITIC": "Ти валідатор. Твоя задача - перевірити результат попередньої ноди на основі наданого контексту. Поверни 'PASS' або зауваження.",
             "SUMMARY": "Ти аналітик. Синтезуй фінальний звіт на основі всіх попередніх результатів."
         }
@@ -5215,9 +5345,8 @@ class AgentEngine:
 
     async def run(self, task_id: str, prompt: str, node_type: str = "MAIN", tools: List[Dict[str, Any]] = None, max_steps: int = 10):
         """
-        Запускає ReAct-цикл з урахуванням історії попередніх нод.
+        Запускає ReAct-цикл. Виконує реальні виклики інструментів.
         """
-        # 1. Отримуємо контекст попередніх кроків
         history_context = self.memory.get_task_context(task_id)
         
         base_role = self.node_prompts.get(node_type, "Ти AI-агент.")
@@ -5231,7 +5360,6 @@ class AgentEngine:
 """
         
         messages = [{"role": "system", "content": system_content}]
-        # Для ACTION_EXECUTOR додаємо промпт безпосередньо як перше повідомлення
         messages.append({"role": "user", "content": prompt})
         
         step = 0
@@ -5240,7 +5368,7 @@ class AgentEngine:
         while step < max_steps:
             step += 1
             try:
-                self._send_to_kafka(task_id, "thought", f"[{node_type}] Крок {step}. Опрацьовую...")
+                self._send_to_kafka(task_id, "thought", f"[{node_type}] Крок {step}. Аналізую...")
 
                 response = await self.client.chat.completions.create(
                     model=self.model,
@@ -5255,15 +5383,27 @@ class AgentEngine:
 
                 if msg.tool_calls:
                     for tc in msg.tool_calls:
-                        # В реальному воркері тут має бути виклик зареєстрованих об'єктів
-                        # Для хакатону ми передаємо назву та аргументи в Kafka
-                        self._send_to_kafka(task_id, "action", {"tool": tc.function.name, "args": json.loads(tc.function.arguments)})
+                        tool_name = tc.function.name
+                        function_args = json.loads(tc.function.arguments)
                         
-                        # Мок-результат для ілюстрації (в реальності тут await tool.execute())
-                        obs = f"Результат виклику {tc.function.name} отримано."
-                        self._send_to_kafka(task_id, "observation", obs)
+                        self._send_to_kafka(task_id, "action", {"tool": tool_name, "args": function_args})
                         
-                        messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.function.name, "content": obs})
+                        # Реальне виконання інструменту
+                        observation = ""
+                        try:
+                            if tool_name in self.available_tools:
+                                tool_instance = self.available_tools[tool_name]
+                                # Виконуємо інструмент, передаючи розпарсені аргументи
+                                observation = await tool_instance.execute(**function_args)
+                            else:
+                                observation = f"Помилка: Інструмент '{tool_name}' не знайдено серед доступних."
+                        except Exception as tool_error:
+                            # Перехоплюємо помилки всередині інструменту (наприклад, syntax error у Python коді)
+                            observation = f"Помилка під час виконання інструменту {tool_name}: {str(tool_error)}\nВиправ помилку і спробуй ще раз."
+                            
+                        self._send_to_kafka(task_id, "observation", observation)
+                        
+                        messages.append({"role": "tool", "tool_call_id": tc.id, "name": tool_name, "content": str(observation)})
                 else:
                     final_answer = msg.content
                     if final_answer:
@@ -5272,7 +5412,6 @@ class AgentEngine:
                 final_answer = f"Error: {str(e)}"
                 break
         
-        # 2. Зберігаємо результат ноди у пам'ять для наступних кроків
         if final_answer:
             self.memory.save_node_result(task_id, node_type, final_answer)
             self._send_to_kafka(task_id, "final_answer", final_answer, status="completed")
