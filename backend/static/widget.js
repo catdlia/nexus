@@ -3,7 +3,7 @@
     const agentId = document.currentScript.getAttribute('data-agent');
     const apiKey = document.currentScript.getAttribute('data-key');
     // Using absolute URL for demo, in production it would be the domain of the NEXUS platform
-    const apiEndpoint = 'http://localhost:8000/api/v1/copilot/chat';
+    const apiEndpoint = 'http://localhost:8000/api/v1/agent/' + agentId + '/chat';
 
     // Create widget elements
     const container = document.createElement('div');

@@ -3,9 +3,15 @@ import ReactFlow, { Background, ReactFlowProvider } from 'reactflow';
 import 'reactflow/dist/style.css';
 import useStore from '../../store/useStore';
 import UniversalAgentNode from './nodes/UniversalAgentNode';
+import MainNode from './nodes/MainNode';
+import CriticNode from './nodes/CriticNode';
+import SummaryNode from './nodes/SummaryNode';
 
 const nodeTypes = {
   customNode: UniversalAgentNode,
+  main: MainNode,
+  critic: CriticNode,
+  summary: SummaryNode
 };
 
 const FlowCanvasInner = () => {

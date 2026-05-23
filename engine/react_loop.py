@@ -219,8 +219,12 @@ class AgentEngine:
             )
             self._emit_graph_update(task_id)
 
-            # Store in DB
-            self.memory.save_node_result(task_id, step_id, summary)
+            # Store in DB safely
+            if self.memory:
+                try:
+                    self.memory.save_node_result(task_id, step_id, summary)
+                except Exception as e:
+                    print(f"Failed to save node result to memory: {e}")
             
             # Pass ONLY summary forward
             accumulated_summary += f"\n- {label}: {summary}"
@@ -230,3 +234,4 @@ class AgentEngine:
 
         self._send_to_kafka(task_id, step_type="workflow_completed", content="Автономний запуск успішно завершено.", status="completed")
         print(f"✅ Задачу {task_id} виконано.")
+        return accumulated_summary  # Return the final text to the HTTP response

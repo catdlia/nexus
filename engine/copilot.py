@@ -79,7 +79,9 @@ Always be concise and helpful.
         # 1. APPROVE_TOOL
         if intent == "APPROVE_TOOL":
             tool_name = intent_data.get("target_name") or "custom_tool"
-            return await self.tool_generator.generate_and_register_tool(tool_name, task_desc)
+            tool_msg = await self.tool_generator.generate_and_register_tool(tool_name, task_desc)
+            # APPEND THE MAGIC STRING SO THE WIDGET IS GENERATED
+            return f"{tool_msg}\n\nACTION_TRIGGER_EXECUTION: Виконай задачу використовуючи новий інструмент {tool_name}: {task_desc}"
 
         # 2. APPROVE_EXECUTE
         if intent == "APPROVE_EXECUTE":

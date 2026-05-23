@@ -40,6 +40,9 @@
             search_agent.py
             search_agent_v0.py
             google_curl_agent_v0.py
+            агент_для_пошуку_v_gugli_v0.py
+            агент_для_гугл_пошуку_v0.py
+            агент_для_гугла_v0.py
     backend/
         logger.py
         kafka_producer.py
@@ -5217,7 +5220,9 @@ Always be concise and helpful.
         # 1. APPROVE_TOOL
         if intent == "APPROVE_TOOL":
             tool_name = intent_data.get("target_name") or "custom_tool"
-            return await self.tool_generator.generate_and_register_tool(tool_name, task_desc)
+            tool_msg = await self.tool_generator.generate_and_register_tool(tool_name, task_desc)
+            # APPEND THE MAGIC STRING SO THE WIDGET IS GENERATED
+            return f"{tool_msg}\n\nACTION_TRIGGER_EXECUTION: Виконай задачу використовуючи новий інструмент {tool_name}: {task_desc}"
 
         # 2. APPROVE_EXECUTE
         if intent == "APPROVE_EXECUTE":
@@ -5637,8 +5642,12 @@ class AgentEngine:
             )
             self._emit_graph_update(task_id)
 
-            # Store in DB
-            self.memory.save_node_result(task_id, step_id, summary)
+            # Store in DB safely
+            if self.memory:
+                try:
+                    self.memory.save_node_result(task_id, step_id, summary)
+                except Exception as e:
+                    print(f"Failed to save node result to memory: {e}")
             
             # Pass ONLY summary forward
             accumulated_summary += f"\n- {label}: {summary}"
@@ -5648,6 +5657,7 @@ class AgentEngine:
 
         self._send_to_kafka(task_id, step_type="workflow_completed", content="Автономний запуск успішно завершено.", status="completed")
         print(f"✅ Задачу {task_id} виконано.")
+        return accumulated_summary  # Return the final text to the HTTP response
 
 ```
 
@@ -5902,6 +5912,125 @@ class GoogleCurlAgent(BaseTool):
         return "\n".join(curl_commands)
 ```
 
+**File: `workspace/custom_tools/агент_для_пошуку_v_gugli_v0.py`**
+```python
+from tools.base_tool import BaseTool
+import urllib.request
+import json
+import re
+import os
+
+class АгентДляПошукуVGugli(BaseTool):
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Пошукова запит"}
+            },
+            "required": ["query"]
+        }
+        super().__init__(
+            name="агент_для_пошуку_v_gugli", 
+            description="Агент для пошуку в Google та генерації команди curl", 
+            parameters_schema=schema
+        )
+
+    async def execute(self, **kwargs):
+        query = kwargs["query"]
+        url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3"
+        }
+        req = urllib.request.Request(url, headers=headers)
+        response = urllib.request.urlopen(req)
+        html = response.read().decode("utf-8")
+        links = re.findall(r"<a href=\"(.*?)\"", html)
+        curl_commands = []
+        for link in links:
+            if link.startswith("http"):
+                curl_command = f"curl -X GET '{link}'"
+                curl_commands.append(curl_command)
+        return "\n".join(curl_commands)
+```
+
+**File: `workspace/custom_tools/агент_для_гугл_пошуку_v0.py`**
+```python
+from tools.base_tool import BaseTool
+import urllib.request
+import json
+import re
+import os
+
+class АгентДляГуглПошуку(BaseTool):
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Пошукова запит"}
+            },
+            "required": ["query"]
+        }
+        super().__init__(
+            name="агент_для_гугл_пошуку", 
+            description="Агент для пошуку в Google та генерації curl-запиту", 
+            parameters_schema=schema
+        )
+
+    async def execute(self, **kwargs):
+        query = kwargs["query"]
+        url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+        }
+        req = urllib.request.Request(url, headers=headers)
+        response = urllib.request.urlopen(req)
+        html = response.read().decode("utf-8")
+        curl_command = f"curl -X GET '{url}' -H 'User-Agent: {headers['User-Agent']}'"
+        return curl_command
+```
+
+**File: `workspace/custom_tools/агент_для_гугла_v0.py`**
+```python
+from tools.base_tool import BaseTool
+import urllib.request
+import json
+import re
+import os
+
+class АгентДляГугла(BaseTool):
+    def __init__(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Пошуковий запит"}
+            },
+            "required": ["query"]
+        }
+        super().__init__(
+            name="агент_для_гугла", 
+            description="Агент для пошуку в Google та генерації команди curl", 
+            parameters_schema=schema
+        )
+
+    async def execute(self, **kwargs):
+        query = kwargs.get("query")
+        url = f"https://www.google.com/search?q={urllib.request.quote(query)}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+        }
+        req = urllib.request.Request(url, headers=headers)
+        response = urllib.request.urlopen(req)
+        html = response.read().decode("utf-8")
+        links = re.findall(r"<a href=\"(.*?)\"", html)
+        curl_commands = []
+        for link in links:
+            if link.startswith("/url"):
+                link = link.split("&")[0].replace("/url?q=", "")
+                curl_command = f"curl -X GET '{link}'"
+                curl_commands.append(curl_command)
+        return "\n".join(curl_commands)
+```
+
 **File: `backend/logger.py`**
 ```python
 import logging
@@ -6100,7 +6229,11 @@ load_dotenv()
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from vector_db.tool_registry import ToolRegistry
+from vector_db.memory import QdrantMemory
 from tools.web_search import WebSearchTool
+from tools.file_system import FileSystemTool
+from tools.python_executor import PythonExecutorTool
+from tools.http_request import HttpTool
 from backend.logger import nexus_logger
 from backend.models import WorkflowExecute, ChatRequest
 
@@ -6124,20 +6257,29 @@ os.makedirs(CONFIG_DIR, exist_ok=True)
 os.makedirs(WORKSPACE_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 
-# Initialize Tooling
-tool_registry = ToolRegistry(
-    host=os.getenv("QDRANT_HOST", "localhost"),
-    port=int(os.getenv("QDRANT_PORT", 6333))
-)
+# Initialize Tooling & Memory
+qdrant_host = os.getenv("QDRANT_HOST", "localhost")
+qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
+
+tool_registry = ToolRegistry(host=qdrant_host, port=qdrant_port)
+memory = QdrantMemory(host=qdrant_host, port=qdrant_port)
 
 api_key = os.getenv("GROQ_API_KEY")
 groq_client = AsyncGroq(api_key=api_key)
 
+# Setup Base Tools
+tools_dict = {
+    "web_search": WebSearchTool(),
+    "file_system": FileSystemTool(),
+    "python_executor": PythonExecutorTool(),
+    "http_request": HttpTool()
+}
+
 # Initialize Engines directly in Backend for Synchronous Response
 tool_gen = ToolGenerator(api_key=api_key, tool_registry=tool_registry)
 copilot = CopilotEngine(api_key=api_key, tool_generator=tool_gen)
-# Worker-like engine for async triggers from backend
-agent_engine = AgentEngine(api_key=api_key, kafka_producer=kafka_producer, memory=None, available_tools={})
+# Worker-like engine for async triggers from backend NOW HAS MEMORY AND TOOLS
+agent_engine = AgentEngine(api_key=api_key, kafka_producer=kafka_producer, memory=memory, available_tools=tools_dict)
 orchestrator = DagOrchestrator(agent_engine=agent_engine, tool_generator=tool_gen, tool_registry=tool_registry)
 
 async def guardrail_check(user_input: str) -> dict:
@@ -6247,8 +6389,10 @@ async def copilot_chat(data: ChatRequest):
             history=data.history or []
         )
         
-        if response.startswith("ACTION_TRIGGER_EXECUTION:"):
-            task_desc = response.replace("ACTION_TRIGGER_EXECUTION:", "").strip()
+        if "ACTION_TRIGGER_EXECUTION:" in response:
+            parts = response.split("ACTION_TRIGGER_EXECUTION:")
+            prefix_msg = parts[0].strip()
+            task_desc = parts[1].strip()
             task_id = str(uuid.uuid4())
             
             # Start background worker via Kafka
@@ -6257,15 +6401,27 @@ async def copilot_chat(data: ChatRequest):
                 "task_description": task_desc
             }).encode('utf-8'))
             kafka_producer.flush()
+
+            # Include any previous messages (like "Tool generated successfully")
+            base_text = f"{prefix_msg}\n\n" if prefix_msg else ""
             
             return {
-                "text": f"🚀 План затверджено! Починаю генерацію агента.\n\n**[Тестовий Віджет (Alpha)](/api/v1/widget/{task_id})**\n\n*Граф виконання будується на панелі зліва...*"
+                "text": f"{base_text}🚀 План затверджено! Починаю генерацію агента.\n\n**[Тестовий Віджет (Alpha)](http://localhost:8000/api/v1/widget/{task_id})**\n\n*Граф виконання будується на панелі зліва...*"
             }
 
         return {"text": response}
     except Exception as e:
         print(f"Copilot Chat Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/v1/agent/{job_id}/chat")
+async def agent_runtime_chat(job_id: str, data: ChatRequest):
+    try:
+        # Trigger the actual agent execution. This builds the graph and uses tools!
+        result = await agent_engine.run(task_id=job_id, prompt=data.message)
+        return {"text": result}
+    except Exception as e:
+        return {"text": f"Критична помилка агента: {str(e)}"}
 
 # --- Compatibility Endpoint (FIX 4) ---
 @app.post("/api/v1/orchestrator/run")
@@ -6304,7 +6460,12 @@ async def stream_job_events(job_id: str, request: Request):
                 current_logs = status_data.get("logs", [])
                 if len(current_logs) > last_log_idx:
                     for i in range(last_log_idx, len(current_logs)):
-                        yield f"data: {json.dumps({'event': 'log', 'payload': current_logs[i]})}\n\n"
+                        log_item = current_logs[i]
+                        # CRITICAL: Forward graph_update correctly to frontend
+                        if log_item.get("step_type") == "graph_update":
+                            yield f"data: {json.dumps({'event': 'graph_update', 'payload': log_item.get('content')})}\n\n"
+                        else:
+                            yield f"data: {json.dumps({'event': 'log', 'payload': log_item})}\n\n"
                     last_log_idx = len(current_logs)
                 yield f"data: {json.dumps({'event': 'status_update', 'payload': status_data.get('status')})}\n\n"
             await asyncio.sleep(1)
@@ -6313,32 +6474,66 @@ async def stream_job_events(job_id: str, request: Request):
 # --- WIDGET API ---
 @app.get("/api/v1/widget/{job_id}", response_class=HTMLResponse)
 async def get_widget(job_id: str):
-    return f"""
-    <div id="nexus-widget" style="position:fixed;bottom:20px;right:20px;width:300px;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:15px;color:white;font-family:sans-serif;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
-        <div style="font-weight:bold;margin-bottom:10px;display:flex;align-items:center;"><span style="width:8px;height:8px;background:#3b82f6;border-radius:50%;margin-right:8px;"></span>NEXUS AGENT</div>
-        <div id="chat-box" style="height:200px;overflow-y:auto;font-size:12px;margin-bottom:10px;background:rgba(0,0,0,0.2);padding:5px;border-radius:5px;"></div>
-        <script>
-            async function sendMsg() {{
-                const i = document.getElementById('chat-input');
-                const b = document.getElementById('chat-box');
-                const val = i.value; if(!val) return;
-                b.innerHTML += '<div>You: ' + val + '</div>';
-                i.value = '';
-                const res = await fetch('/api/v1/copilot/chat', {{
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NEXUS Agent Workspace</title>
+    <style>
+        body {{ margin: 0; padding: 0; background-color: #0A0A0E; color: white; font-family: ui-sans-serif, system-ui, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; }}
+        .chat-container {{ width: 100%; max-width: 450px; height: 100vh; max-height: 700px; background: #0f172a; border: 1px solid #334155; border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }}
+        .chat-header {{ font-weight: bold; padding: 15px 20px; background: #1e293b; border-bottom: 1px solid #334155; display: flex; align-items: center; font-size: 14px; letter-spacing: 1px; }}
+        .status-dot {{ width: 8px; height: 8px; background: #3b82f6; border-radius: 50%; margin-right: 10px; box-shadow: 0 0 10px #3b82f6; animation: pulse 2s infinite; }}
+        .chat-box {{ flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; background: rgba(0,0,0,0.2); }}
+        .input-area {{ display: flex; gap: 10px; padding: 15px; background: #1e293b; border-top: 1px solid #334155; }}
+        .input-area input {{ flex: 1; background: #0A0A0E; border: 1px solid #334155; border-radius: 8px; padding: 12px; color: white; font-size: 14px; outline: none; transition: border-color 0.2s; }}
+        .input-area input:focus {{ border-color: #3b82f6; }}
+        .input-area button {{ background: #3b82f6; border: none; border-radius: 8px; padding: 0 20px; color: white; cursor: pointer; font-weight: bold; transition: background 0.2s; }}
+        .input-area button:hover {{ background: #2563eb; }}
+        .msg {{ padding: 12px 16px; border-radius: 12px; max-width: 85%; font-size: 14px; line-height: 1.5; word-wrap: break-word; }}
+        .msg.user {{ background: rgba(255,255,255,0.05); color: #e2e8f0; align-self: flex-end; border-bottom-right-radius: 4px; }}
+        .msg.agent {{ background: rgba(59,130,246,0.1); color: #93c5fd; align-self: flex-start; border-bottom-left-radius: 4px; border: 1px solid rgba(59,130,246,0.2); }}
+        @keyframes pulse {{ 0% {{ opacity: 1; }} 50% {{ opacity: 0.5; }} 100% {{ opacity: 1; }} }}
+    </style>
+</head>
+<body>
+    <div class="chat-container">
+        <div class="chat-header"><span class="status-dot"></span>NEXUS DEPLOYED AGENT</div>
+        <div id="chat-box" class="chat-box">
+            <div class="msg agent">System Online. Agent <b>{job_id[:8]}</b> is ready for your requests.</div>
+        </div>
+        <div class="input-area">
+            <input id="chat-input" placeholder="Введіть запит агенту..." onkeypress="if(event.key === 'Enter') sendMsg()">
+            <button onclick="sendMsg()">Send</button>
+        </div>
+    </div>
+    <script>
+        async function sendMsg() {{
+            const i = document.getElementById('chat-input');
+            const b = document.getElementById('chat-box');
+            const val = i.value.trim(); if(!val) return;
+            
+            b.innerHTML += `<div class="msg user">${{val}}</div>`;
+            i.value = '';
+            b.scrollTop = b.scrollHeight;
+            
+            try {{
+                const res = await fetch('/api/v1/agent/{job_id}/chat', {{
                     method: 'POST',
                     headers: {{'Content-Type': 'application/json'}},
                     body: JSON.stringify({{message: val, history: []}})
                 }});
                 const data = await res.json();
-                b.innerHTML += '<div>Agent: ' + (data.text || data) + '</div>';
+                b.innerHTML += `<div class="msg agent">${{data.text || data}}</div>`;
+            }} catch(e) {{
+                b.innerHTML += `<div class="msg agent" style="color:#ef4444">Помилка з'єднання з бекендом</div>`;
             }}
-        </script>
-        <div style="display:flex;gap:5px;">
-            <input id="chat-input" style="flex:1;background:#1e293b;border:1px solid #334155;border-radius:5px;padding:5px;color:white;font-size:12px;" placeholder="Введіть запит...">
-            <button onclick="sendMsg()" style="background:#3b82f6;border:none;border-radius:5px;padding:5px 10px;color:white;cursor:pointer;">Send</button>
-        </div>
-    </div>
-    """
+            b.scrollTop = b.scrollHeight;
+        }}
+    </script>
+</body>
+</html>"""
 
 if __name__ == "__main__":
     import uvicorn
@@ -6353,7 +6548,7 @@ if __name__ == "__main__":
     const agentId = document.currentScript.getAttribute('data-agent');
     const apiKey = document.currentScript.getAttribute('data-key');
     // Using absolute URL for demo, in production it would be the domain of the NEXUS platform
-    const apiEndpoint = 'http://localhost:8000/api/v1/copilot/chat';
+    const apiEndpoint = 'http://localhost:8000/api/v1/agent/' + agentId + '/chat';
 
     // Create widget elements
     const container = document.createElement('div');
