@@ -4,18 +4,7 @@
     <option name="autoReloadType" value="ALL" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="b12b8dbf-4410-4ece-b635-4f5417370939" name="Changes" comment="">
-      <change afterPath="$PROJECT_DIR$/vector_db/tool_registry.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/GEMINI.md" beforeDir="false" afterPath="$PROJECT_DIR$/GEMINI.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/architecture-draft.md" beforeDir="false" afterPath="$PROJECT_DIR$/architecture-draft.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/backend/kafka_producer.py" beforeDir="false" afterPath="$PROJECT_DIR$/backend/kafka_producer.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/backend/main.py" beforeDir="false" afterPath="$PROJECT_DIR$/backend/main.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/backend/models.py" beforeDir="false" afterPath="$PROJECT_DIR$/backend/models.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docker-compose.yml" beforeDir="false" afterPath="$PROJECT_DIR$/docker-compose.yml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/engine/react_loop.py" beforeDir="false" afterPath="$PROJECT_DIR$/engine/react_loop.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/requirements.txt" beforeDir="false" afterPath="$PROJECT_DIR$/requirements.txt" afterDir="false" />
-    </list>
+    <list default="true" id="b12b8dbf-4410-4ece-b635-4f5417370939" name="Changes" comment="Покращено фастапі для прослуховування + API для Векторної бази скілів (RAG)" />
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -87,12 +76,25 @@
       <workItem from="1779440482652" duration="988000" />
       <workItem from="1779446980891" duration="2768000" />
       <workItem from="1779476329765" duration="1666000" />
-      <workItem from="1779517842491" duration="4080000" />
+      <workItem from="1779517842491" duration="4408000" />
     </task>
+    <task id="LOCAL-00001" summary="Покращено фастапі для прослуховування + API для Векторної бази скілів (RAG)">
+      <option name="closed" value="true" />
+      <created>1779522071612</created>
+      <option name="number" value="00001" />
+      <option name="presentableId" value="LOCAL-00001" />
+      <option name="project" value="LOCAL" />
+      <updated>1779522071612</updated>
+    </task>
+    <option name="localTasksCounter" value="2" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
     <option name="version" value="3" />
+  </component>
+  <component name="VcsManagerConfiguration">
+    <MESSAGE value="Покращено фастапі для прослуховування + API для Векторної бази скілів (RAG)" />
+    <option name="LAST_COMMIT_MESSAGE" value="Покращено фастапі для прослуховування + API для Векторної бази скілів (RAG)" />
   </component>
   <component name="com.intellij.coverage.CoverageDataManagerImpl">
     <SUITE FILE_PATH="coverage/ai_test$main.coverage" NAME="main Coverage Results" MODIFIED="1779521392993" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$/backend" />
