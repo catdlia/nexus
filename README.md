@@ -1,4 +1,4 @@
-# ⚡ NEXUS: AI CI/CD Pipeline & Multi-Agent Flow Engine
+# ⚡ NEXUS: AI Multi-Agent Flow Engine
 
 > **🚧 IMPORTANT: WORK IN PROGRESS (WIP)**  
 > This project is actively under development, and several core orchestration modules are evolving. Below is the current architecture overview, setup instructions, and priority roadmap items for the team.
@@ -7,7 +7,7 @@
 
 ## 📌 About the Project
 
-**NEXUS** is an AI CI/CD Pipeline and visual orchestration platform for multi-agent LLM workflows. The system brings together:
+**NEXUS** is an visual orchestration platform for multi-agent LLM workflows. The system brings together:
 * **DAG Orchestrator & Graph Compiler:** Compiles and executes structured Directed Acyclic Graph (DAG) task pipelines.
 * **ReAct Loop & Consensus Engine:** Manages autonomous agent reasoning cycles, dynamic tool generation, and multi-agent consensus validation.
 * **Visual Flow Studio:** A React-based canvas for designing agent workflows, configuring nodes, and monitoring execution flows in real time.
