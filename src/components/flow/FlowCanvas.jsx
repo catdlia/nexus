@@ -6,12 +6,22 @@ import UniversalAgentNode from './nodes/UniversalAgentNode';
 import MainNode from './nodes/MainNode';
 import CriticNode from './nodes/CriticNode';
 import SummaryNode from './nodes/SummaryNode';
+import ActionNode from './nodes/ActionNode';
 
 const nodeTypes = {
   customNode: UniversalAgentNode,
   main: MainNode,
+  MAIN: MainNode,
   critic: CriticNode,
-  summary: SummaryNode
+  CRITIC: CriticNode,
+  CRITIC_GUARDRAIL: CriticNode,
+  summary: SummaryNode,
+  SUMMARY: SummaryNode,
+  action: ActionNode,
+  ACTION: ActionNode,
+  ACTION_EXECUTOR: ActionNode,
+  model: ActionNode,
+  MODEL: ActionNode,
 };
 
 const FlowCanvasInner = () => {

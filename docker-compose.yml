@@ -33,7 +33,7 @@ services:
   orchestrator-backend:
     build:
       context: .
-      dockerfile: Dockerfile.backend
+      dockerfile: backend/Dockerfile
     container_name: orchestrator-backend
     ports:
       - "8000:8000"

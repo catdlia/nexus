@@ -1,0 +1,79 @@
+name: 'nexus_post_classification_trace'
+description: 'Execution trace showing how we arrived at the result'
+nodes:
+  - id: "node_input_orchestrator"
+    type: "MAIN"
+    position: { x: 400, y: 50 }
+    model_config:
+      model: "gemini-1.5-pro"
+      temperature: 0.2
+    instruction: |
+      Received user prompt: "Analyze market trends".
+      Delegating to Model Zoo for consensus.
+    logs:
+      - "[INFO] Parsed intent: Market Analysis"
+      - "[INFO] Branching to 3 independent models..."
+
+  - id: "node_branch_groq"
+    type: "ACTION_EXECUTOR"
+    position: { x: 50, y: 250 }
+    model_config:
+      model: "groq-llama-3.3-70b"
+      temperature: 0.1
+    instruction: |
+      Execute rapid data retrieval and sentiment analysis.
+    logs:
+      - "[REQ] GET /api/market_data"
+      - "[LOG] Parsed 15k rows. Sentiment: Bullish."
+
+  - id: "node_branch_gemini"
+    type: "ACTION_EXECUTOR"
+    position: { x: 400, y: 250 }
+    model_config:
+      model: "gemini-1.5-flash"
+      temperature: 0.2
+    instruction: |
+      Perform logical structuring and historical comparison.
+    logs:
+      - "[THINK] Comparing 2023 vs 2024 trends..."
+      - "[LOG] Found correlation in Q3 metrics."
+
+  - id: "node_branch_qwen"
+    type: "ACTION_EXECUTOR"
+    position: { x: 750, y: 250 }
+    model_config:
+      model: "qwen-2.5-coder"
+      temperature: 0.0
+    instruction: |
+      Write python scripts to generate statistical charts.
+    logs:
+      - "[EXEC] Running matplotlib script..."
+      - "[SUCCESS] Generated base64 chart data."
+
+  - id: "node_final_orchestrator"
+    type: "SUMMARY"
+    position: { x: 400, y: 500 }
+    model_config:
+      model: "gpt-4o"
+      temperature: 0.3
+    instruction: |
+      Synthesize outputs from Groq, Gemini, and Qwen.
+      Generate final output payload and YAML trace.
+    logs:
+      - "[MERGE] Resolving conflicts between models."
+      - "[LOG] Groq sentiment + Qwen charts combined."
+      - "[YAML] Dumping graph trace to file."
+
+edges:
+  - source: "node_input_orchestrator"
+    target: "node_branch_groq"
+  - source: "node_input_orchestrator"
+    target: "node_branch_gemini"
+  - source: "node_input_orchestrator"
+    target: "node_branch_qwen"
+  - source: "node_branch_groq"
+    target: "node_final_orchestrator"
+  - source: "node_branch_gemini"
+    target: "node_final_orchestrator"
+  - source: "node_branch_qwen"
+    target: "node_final_orchestrator"
