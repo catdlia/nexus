@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator-backend
+  namespace: nexus
+  labels:
+    app: orchestrator-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orchestrator-backend
+  template:
+    metadata:
+      labels:
+        app: orchestrator-backend
+    spec:
+      containers:
+        - name: backend
+          image: ghcr.io/catdlia/nexus-backend:latest
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: nexus-config
+          env:
+            - name: GROQ_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: nexus-secrets
+                  key: GROQ_API_KEY
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1.5Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator-backend
+  namespace: nexus
+  labels:
+    app: orchestrator-backend
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: 8000
+      name: http
+  selector:
+    app: orchestrator-backend

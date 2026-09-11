@@ -1,5 +1,5 @@
 import React, { useCallback, useRef } from 'react';
-import ReactFlow, { Background, ReactFlowProvider } from 'reactflow';
+import ReactFlow, { Background, Controls, MiniMap, ReactFlowProvider } from 'reactflow';
 import 'reactflow/dist/style.css';
 import useStore from '../../store/useStore';
 import UniversalAgentNode from './nodes/UniversalAgentNode';
@@ -31,6 +31,7 @@ const FlowCanvasInner = () => {
   const edges = useStore((state) => state.edges) || [];
   const onNodesChange = useStore((state) => state.onNodesChange);
   const onEdgesChange = useStore((state) => state.onEdgesChange);
+  const onConnect = useStore((state) => state.onConnect);
 
   const setSelectedNode = useStore((state) => state.setSelectedNode);
   const setSelectedEdge = useStore((state) => state.setSelectedEdge);
@@ -54,6 +55,7 @@ const FlowCanvasInner = () => {
         edges={edges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
+        onConnect={onConnect}
         onNodeClick={onNodeClick}
         onEdgeClick={onEdgeClick}
         onPaneClick={onPaneClick}
@@ -61,16 +63,17 @@ const FlowCanvasInner = () => {
         fitView
         className="z-10"
       >
-        <Background color="rgba(255,255,255,0.02)" gap={40} />
+        <Background color="rgba(255,255,255,0.03)" gap={32} size={1} />
+        <Controls className="!bg-[#15151e] !border-white/10 !rounded-lg overflow-hidden [&>button]:!border-white/10 [&>button]:!fill-gray-300" />
       </ReactFlow>
     </div>
   );
 };
 
 const FlowCanvas = () => (
-    <ReactFlowProvider>
-        <FlowCanvasInner />
-    </ReactFlowProvider>
+  <ReactFlowProvider>
+    <FlowCanvasInner />
+  </ReactFlowProvider>
 );
 
 export default FlowCanvas;

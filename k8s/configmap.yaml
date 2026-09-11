@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nexus-config
+  namespace: nexus
+data:
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  QDRANT_HOST: "qdrant"
+  QDRANT_PORT: "6333"
+  NEXUS_MODELS_ZOO: '["meta-llama/llama-4-scout-17b-16e-instruct","llama-3.3-70b-versatile","qwen/qwen3-32b","openai/gpt-oss-120b"]'
+  NEXUS_JUDGE_MODEL: "llama-3.1-8b-instant"

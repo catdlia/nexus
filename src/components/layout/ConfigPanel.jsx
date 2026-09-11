@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import useStore from '../../store/useStore';
 import { CopilotAPI } from '../../api/services';
-import { Settings, Shield, Tool, MessageSquare } from 'lucide-react';
+import { Settings, Shield, Wrench, MessageSquare } from 'lucide-react';
 
 const ConfigPanel = () => {
   const { addNotification } = useStore();
@@ -66,7 +66,7 @@ const ConfigPanel = () => {
       {/* Tools */}
       <div className="mb-8">
         <div className="flex items-center gap-2 mb-3 text-sm font-semibold text-gray-400">
-          <Tool className="w-4 h-4" />
+          <Wrench className="w-4 h-4" />
           AVAILABLE TOOLS
         </div>
         <div className="space-y-2">

@@ -1,8 +1,20 @@
 import { create } from 'zustand'
-import { applyNodeChanges, applyEdgeChanges } from 'reactflow'
+import { applyNodeChanges, applyEdgeChanges, addEdge } from 'reactflow'
 import yaml from 'js-yaml'
 
+const DEFAULT_MODELS = [
+  { id: 'meta-llama/llama-4-scout-17b-16e-instruct', name: 'Llama 4 Scout (17B)', status: 'idle', latency: null, preview: '' },
+  { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 (70B)', status: 'idle', latency: null, preview: '' },
+  { id: 'qwen/qwen3-32b', name: 'Qwen 3 (32B)', status: 'idle', latency: null, preview: '' },
+  { id: 'openai/gpt-oss-120b', name: 'OpenAI GPT-OSS (120B)', status: 'idle', latency: null, preview: '' },
+  { id: 'llama-3.1-8b-instant', name: 'Consensus Judge (Llama 3.1 8B)', status: 'idle', latency: null, preview: '' },
+];
+
 const useStore = create((set, get) => ({
+  // --- НАВІГАЦІЯ ТА ВКЛАДКИ ---
+  activeTab: 'canvas', // 'canvas' | 'consensus' | 'config' | 'widget'
+  setActiveTab: (tab) => set({ activeTab: tab }),
+
   // --- СПОВІЩЕННЯ ---
   notifications: [],
   addNotification: (message, type = 'error') => {
@@ -21,7 +33,7 @@ const useStore = create((set, get) => ({
     const currentProjects = get().projects || [];
     const newProject = {
       id: `proj-${Date.now()}`,
-      name: name || `XAI Project #${currentProjects.length + 1}`,
+      name: name || `NEXUS Project #${currentProjects.length + 1}`,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -38,18 +50,22 @@ const useStore = create((set, get) => ({
       edges: [],
       selectedNodeData: null,
       selectedEdgeData: null,
-      messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті.' }],
+      messages: [{ role: 'model', text: 'Проєкт активовано. Очікую ваш запит у чаті Копілота.' }],
       isThinking: false,
       pollIntervalId: null,
-      activeAnalysisId: null
+      activeAnalysisId: null,
+      currentJobId: null,
+      activeTab: 'canvas',
+      brainstormingStatus: DEFAULT_MODELS.map(m => ({ ...m }))
     });
   },
 
   closeProject: () => set({ activeProjectId: null }),
 
-  // --- АНАЛІЗИ (Сесії всередині проєкту) ---
+  // --- СЕСІЇ (АНАЛІЗИ) ---
   analyses: [],
   activeAnalysisId: null,
+  currentJobId: null,
 
   createNewAnalysis: () => {
     if (get().pollIntervalId) clearTimeout(get().pollIntervalId);
@@ -64,13 +80,14 @@ const useStore = create((set, get) => ({
       edges: [],
       selectedNodeData: null,
       selectedEdgeData: null,
-      messages: [{ role: 'model', text: 'Нову сесію створено. Очікую ваш запит.' }],
+      messages: [{ role: 'model', text: 'Нову сесію створено. Опишіть ціль для автономного агента.' }],
       isThinking: false,
-      pollIntervalId: null
+      pollIntervalId: null,
+      currentJobId: null
     });
   },
 
-  // --- СТАН ГРАФА ---
+  // --- СТАН ГРАФА (REACT FLOW) ---
   nodes: [],
   edges: [],
   selectedNodeData: null,
@@ -81,10 +98,34 @@ const useStore = create((set, get) => ({
 
   onNodesChange: (changes) => set({ nodes: applyNodeChanges(changes, get().nodes) }),
   onEdgesChange: (changes) => set({ edges: applyEdgeChanges(changes, get().edges) }),
+  
+  // Інтерактивне ручне з'єднання нод (TASK-06)
+  onConnect: (connection) => {
+    set({
+      edges: addEdge({
+        ...connection,
+        animated: true,
+        style: { stroke: '#3b82f6', strokeWidth: 2 }
+      }, get().edges)
+    });
+  },
 
   setSelectedNode: (nodeId) => {
     const node = get().nodes.find(n => n.id === nodeId);
-    if (node) set({ selectedNodeData: { ...node.data.meta, id: node.id }, selectedEdgeData: null });
+    if (node) {
+      set({ 
+        selectedNodeData: { 
+          ...(node.data?.meta || {}), 
+          id: node.id,
+          label: node.data?.label || node.id,
+          model: node.data?.model || 'llama-3.3-70b-versatile',
+          status: node.data?.status || 'pending',
+          is_breakpoint: !!node.data?.is_breakpoint,
+          tool_requirements: node.data?.tool_requirements || ['*']
+        }, 
+        selectedEdgeData: null 
+      });
+    }
   },
 
   setSelectedEdge: (edgeId) => {
@@ -92,13 +133,125 @@ const useStore = create((set, get) => ({
     if (edge) set({ selectedEdgeData: { ...edge.data, id: edge.id }, selectedNodeData: null });
   },
 
-  // --- ЧАТ ---
+  // Зміна моделі для конкретної ноди (TASK-07)
+  updateNodeModel: (nodeId, newModel) => {
+    set((state) => {
+      const updatedNodes = state.nodes.map((node) => {
+        if (node.id === nodeId) {
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              model: newModel,
+              meta: { ...(node.data?.meta || {}), model: newModel }
+            }
+          };
+        }
+        return node;
+      });
+
+      const updatedSelected = state.selectedNodeData?.id === nodeId
+        ? { ...state.selectedNodeData, model: newModel }
+        : state.selectedNodeData;
+
+      return { nodes: updatedNodes, selectedNodeData: updatedSelected };
+    });
+  },
+
+  // Перемикання точки зупину (Breakpoint) на ноді (TASK-08)
+  toggleNodeBreakpoint: (nodeId) => {
+    set((state) => {
+      const updatedNodes = state.nodes.map((node) => {
+        if (node.id === nodeId) {
+          const currentBp = !!node.data?.is_breakpoint;
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              is_breakpoint: !currentBp
+            }
+          };
+        }
+        return node;
+      });
+
+      const updatedSelected = state.selectedNodeData?.id === nodeId
+        ? { ...state.selectedNodeData, is_breakpoint: !state.selectedNodeData.is_breakpoint }
+        : state.selectedNodeData;
+
+      return { nodes: updatedNodes, selectedNodeData: updatedSelected };
+    });
+  },
+
+  // --- BRAINSTORMING / CONSENSUS MODEL ZOO STATE (TASK-05) ---
+  brainstormingStatus: DEFAULT_MODELS.map(m => ({ ...m })),
+
+  updateModelStatus: (modelId, status, latency = null, preview = '') => {
+    set((state) => ({
+      brainstormingStatus: state.brainstormingStatus.map(m => 
+        (m.id === modelId || m.id.includes(modelId)) 
+          ? { ...m, status, latency: latency || m.latency, preview: preview || m.preview } 
+          : m
+      )
+    }));
+  },
+
+  resetBrainstorming: () => {
+    set({ brainstormingStatus: DEFAULT_MODELS.map(m => ({ ...m })) });
+  },
+
+  // --- BREAKPOINT EXECUTION CONTROL (TASK-08) ---
+  resumeExecution: async (jobId, approved = true, feedback = null) => {
+    const id = jobId || get().currentJobId;
+    if (!id) return;
+
+    try {
+      const baseUrl = window.location.hostname === 'localhost' ? 'http://localhost:8000' : '';
+      const res = await fetch(`${baseUrl}/api/v1/agent/${id}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: id, approved, feedback })
+      });
+      const data = await res.json();
+      get().addNotification(`Виконання відновлено (${approved ? 'Схвалено' : 'Відхилено'})`, 'success');
+      set({ executionStatus: 'processing' });
+      return data;
+    } catch (e) {
+      console.error("Resume error:", e);
+      get().addNotification("Не вдалося відновити виконання", "error");
+    }
+  },
+
+  // --- DYNAMIC WIDGET DATA (TASK-17 / TASK-18) ---
+  widgetData: null,
+  isWidgetLoading: false,
+
+  fetchWidgetData: async (jobId) => {
+    const id = jobId || get().currentJobId;
+    if (!id) return;
+
+    set({ isWidgetLoading: true });
+    try {
+      const baseUrl = window.location.hostname === 'localhost' ? 'http://localhost:8000' : '';
+      const res = await fetch(`${baseUrl}/api/v1/widget/${id}/data`);
+      if (res.ok) {
+        const data = await res.json();
+        set({ widgetData: data, isWidgetLoading: false });
+      } else {
+        set({ isWidgetLoading: false });
+      }
+    } catch (e) {
+      console.error("Fetch widget error:", e);
+      set({ isWidgetLoading: false });
+    }
+  },
+
+  // --- ЧАТ КОПІЛОТА ---
   messages: [{ role: 'model', text: 'Систему ініціалізовано. Опишіть задачу.' }],
 
   sendMessage: async (text) => {
     if (!get().activeAnalysisId) get().createNewAnalysis();
 
-    // Зберігаємо історію до додавання нового повідомлення
     const currentMessages = get().messages || [];
     const history = currentMessages.map(m => ({ role: m.role, text: m.text }));
 
@@ -110,27 +263,27 @@ const useStore = create((set, get) => ({
       edges: []
     }));
 
+    get().resetBrainstorming();
+
     try {
-      // Використовуємо CopilotAPI для чату (синхронно тепер)
       const { CopilotAPI } = await import('../api/services');
       const response = await CopilotAPI.chat(text, "", "", history);
-      
       const responseText = response.text || response;
+      const jobId = response.job_id;
       
       set((state) => ({
         messages: [...(state.messages || []), { role: 'model', text: responseText }],
-        isThinking: false
+        isThinking: false,
+        currentJobId: jobId || state.currentJobId
       }));
 
-      // Якщо AI тригернув виконання, він зазвичай повертає текст із посиланням на віджет або таск ID
       const match = responseText.match(/widget\/([a-f0-9-]+)/);
-      if (match && match[1]) {
-         const jobId = match[1];
-         // Тут можна було б запустити SSE, але ми також маємо /orchestrator/run для сумісності
-         // Запустимо "фіктивний" запуск оркестратора для сумісності з UI-компонентами
-         get().startSSEStream(jobId);
+      const resolvedJobId = jobId || (match && match[1]);
+      if (resolvedJobId) {
+        set({ currentJobId: resolvedJobId });
+        get().startSSEStream(resolvedJobId);
+        get().fetchWidgetData(resolvedJobId);
       }
-
     } catch (error) {
       console.error("Помилка API:", error);
       set({ isThinking: false });
@@ -138,7 +291,7 @@ const useStore = create((set, get) => ({
     }
   },
 
-  // --- SSE STREAMING (Відновлено) ---
+  // --- SSE STREAMING ---
   eventSource: null,
   startSSEStream: (jobId) => {
     get().stopSSEStream();
@@ -146,22 +299,55 @@ const useStore = create((set, get) => ({
     const es = new EventSource(`${baseUrl}/api/v1/stream/${jobId}`);
     
     es.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (data.event === 'graph_update') {
-        const { nodes, edges } = data.payload;
-        set({ 
-          nodes: nodes.map((n, idx) => ({
-            id: n.id,
-            type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
-            position: { x: 250, y: idx * 180 + 50 },
-            data: { label: n.label, status: n.status, meta: n.actions[0] || {} }
-          })),
-          edges: edges.map(e => ({ ...e, animated: true }))
-        });
-      }
-      if (data.event === 'status_update') {
-        set({ executionStatus: data.payload });
-        if (data.payload === 'completed') set({ isThinking: false });
+      try {
+        const data = JSON.parse(event.data);
+        
+        if (data.event === 'graph_update') {
+          const { nodes, edges } = data.payload || {};
+          if (Array.isArray(nodes)) {
+            set({ 
+              nodes: nodes.map((n, idx) => ({
+                id: n.id,
+                type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
+                position: { x: 250, y: idx * 180 + 50 },
+                data: { 
+                  label: n.label || n.id, 
+                  status: n.status, 
+                  model: n.model || 'llama-3.3-70b-versatile',
+                  is_breakpoint: !!n.is_breakpoint,
+                  meta: n.actions?.[0] || n.meta || {} 
+                }
+              })),
+              edges: (edges || []).map(e => ({ ...e, animated: true }))
+            });
+          }
+        }
+        
+        if (data.event === 'model_zoo_event') {
+          const item = data.payload || {};
+          const stepType = item.step_type;
+          const content = item.content || {};
+          const model = content.model || item.model;
+          if (model) {
+            const status = stepType === 'model_started' ? 'thinking' : stepType === 'model_completed' ? 'completed' : 'failed';
+            get().updateModelStatus(model, status, content.latency_ms, content.preview || content.error);
+          }
+        }
+
+        if (data.event === 'breakpoint_paused') {
+          set({ executionStatus: 'paused' });
+          get().addNotification("⏸️ Досягнуто Breakpoint. Потрібне схвалення користувача.", "info");
+        }
+
+        if (data.event === 'status_update') {
+          set({ executionStatus: data.payload });
+          if (data.payload === 'completed') {
+            set({ isThinking: false });
+            get().fetchWidgetData(jobId);
+          }
+        }
+      } catch (err) {
+        console.error("SSE parse error:", err);
       }
     };
     set({ eventSource: es });
@@ -174,27 +360,24 @@ const useStore = create((set, get) => ({
     }
   },
 
-  // --- ГЕНЕРАТОР ГРАФА ---
-  // Тепер функція ПРИЙМАЄ реальний yaml від бекенду
+  // --- ГЕНЕРАТОР ГРАФА З YAML ---
   renderYamlTrace: (realYamlString) => {
     try {
-      // Парсимо те, що прийшло від Іллі, а не мок!
       const data = yaml.load(realYamlString);
-
-      const parsedNodes = data.nodes.map((n, idx) => ({
+      const parsedNodes = (data.nodes || []).map((n, idx) => ({
         id: n.id,
         type: n.type || 'customNode',
-        position: { x: 250, y: idx * 180 + 50 }, // Якщо Ілля зможе генерувати x,y - взагалі топ
-        data: { label: n.id, status: n.status, meta: n.meta }
+        position: { x: 250, y: idx * 180 + 50 },
+        data: { label: n.id, status: n.status, meta: n.meta, model: n.model }
       }));
 
-      const parsedEdges = data.edges.map((e, idx) => ({
+      const parsedEdges = (data.edges || []).map((e, idx) => ({
         id: `e-${idx}`,
         source: e.source,
         target: e.target,
         animated: true,
         data: e.data,
-        style: { stroke: e.source.includes('validator') ? '#ef4444' : '#10b981', strokeWidth: 2 }
+        style: { stroke: e.source?.includes('validator') ? '#ef4444' : '#10b981', strokeWidth: 2 }
       }));
 
       set({
@@ -202,11 +385,11 @@ const useStore = create((set, get) => ({
         edges: parsedEdges,
         executionStatus: 'completed',
         isThinking: false,
-        messages: [...(get().messages || []), { role: 'model', text: "Аналіз завершено. Граф побудовано на основі реальних даних!" }]
+        messages: [...(get().messages || []), { role: 'model', text: "Аналіз завершено. Граф успішно синхронізовано!" }]
       });
     } catch (e) {
-      console.error("Помилка парсингу реального YAML:", e);
-      get().addNotification("Бекенд прислав невалідний YAML", "error");
+      console.error("Помилка парсингу YAML:", e);
+      get().addNotification("Невалідний формат YAML", "error");
     }
   }
 }));
