@@ -78,6 +78,8 @@ class DagOrchestrator:
         """Відновлює виконання зупиненої задачі."""
         if job_id in self.active_breakpoints:
             bp = self.active_breakpoints[job_id]
+            if node_id and bp.get("node_id") and str(node_id) != str(bp.get("node_id")):
+                return False
             bp["approved"] = approved
             bp["feedback"] = feedback
             bp["event"].set()
@@ -128,6 +130,12 @@ class DagOrchestrator:
             if edge.get("source") == failed_id and edge.get("target") != repair_id:
                 edge["source"] = repair_id
 
+        # Оновлюємо dependencies у залежних нодах
+        for n in updated_nodes:
+            deps = n.get("dependencies")
+            if isinstance(deps, list) and failed_id in deps and n.get("id") != repair_id:
+                n["dependencies"] = [repair_id if d == failed_id else d for d in deps]
+
         self.engine._send_to_kafka(
             job_id, 
             step_type="graph_rewired", 
@@ -141,18 +149,22 @@ class DagOrchestrator:
     async def execute_dag(
         self, 
         job_id: str, 
-        nodes: List[Dict[str, Any]], 
-        edges: List[Dict[str, Any]], 
+        nodes: List[Any], 
+        edges: List[Any], 
         initial_context: str = ""
     ) -> Dict[str, Any]:
         """
         Повне виконання графа з топологічним сортуванням, паралельними гілками,
         бар'єрами синхронізації, брейкпоінтами та дворівневим самовідновленням.
         """
-        if not validate_dag(nodes, edges):
+        # Підтримка як словників, так і моделей Pydantic
+        norm_nodes = [n.model_dump() if hasattr(n, "model_dump") else dict(n) for n in nodes]
+        norm_edges = [e.model_dump() if hasattr(e, "model_dump") else dict(e) for e in edges]
+
+        if not validate_dag(norm_nodes, norm_edges):
             raise ValueError("Invalid DAG provided: graph contains cycles or invalid dependencies.")
 
-        batches = find_parallel_batches(nodes, edges)
+        batches = find_parallel_batches(norm_nodes, norm_edges)
         node_results: Dict[str, Dict[str, Any]] = {}
         accumulated_context = initial_context or "Початок роботи графа."
 
@@ -162,8 +174,8 @@ class DagOrchestrator:
             "completed_batches": 0
         }
 
-        current_nodes = list(nodes)
-        current_edges = list(edges)
+        current_nodes = list(norm_nodes)
+        current_edges = list(norm_edges)
 
         for batch_idx, batch in enumerate(batches):
             print(f"⚡ Batch {batch_idx + 1}/{len(batches)} executing {len(batch)} parallel node(s): {[n.get('id') for n in batch]}")
@@ -173,8 +185,8 @@ class DagOrchestrator:
                 if node.get("is_breakpoint"):
                     resume_info = await self.pause_for_breakpoint(job_id, node)
                     if not resume_info.get("approved"):
-                        print(f"Node {node.get('id')} rejected by user in breakpoint. Triggering healing...")
-                        node["instruction"] += f" (User Feedback: {resume_info.get('feedback', 'Rejected')})"
+                        print(f"Node {node.get('id')} rejected by user in breakpoint. Activating Level 2 healing...")
+                        node["rejected_feedback"] = resume_info.get("feedback", "Rejected by human reviewer")
 
             # Виконуємо всі ноди батчу ПАРАЛЕЛЬНО (Branch Parallelism)
             async def run_single_node(node: Dict[str, Any]):
@@ -187,17 +199,40 @@ class DagOrchestrator:
                     if dep_summaries:
                         node_context += "\n" + "\n".join(dep_summaries)
 
+                if node.get("rejected_feedback"):
+                    # Level 2 Self-Healing for human-rejected node
+                    repair_node, upd_nodes, upd_edges = await self.heal_node_failure(
+                        job_id, node, node["rejected_feedback"], current_nodes, current_edges
+                    )
+                    current_nodes.clear()
+                    current_nodes.extend(upd_nodes)
+                    current_edges.clear()
+                    current_edges.extend(upd_edges)
+                    return await self.engine.execute_node(job_id, repair_node, node_context)
+
                 try:
                     res = await self.engine.execute_node(job_id, node, node_context)
                     if not res.get("success"):
                         # Level 2 Self-Healing
-                        repair_node, _, _ = await self.heal_node_failure(job_id, node, res.get("full_result", "failed"), current_nodes, current_edges)
+                        repair_node, upd_nodes, upd_edges = await self.heal_node_failure(
+                            job_id, node, res.get("full_result", "failed"), current_nodes, current_edges
+                        )
+                        current_nodes.clear()
+                        current_nodes.extend(upd_nodes)
+                        current_edges.clear()
+                        current_edges.extend(upd_edges)
                         repair_res = await self.engine.execute_node(job_id, repair_node, node_context)
                         return repair_res
                     return res
                 except Exception as ex:
                     # Level 2 Self-Healing upon unhandled exception
-                    repair_node, _, _ = await self.heal_node_failure(job_id, node, str(ex), current_nodes, current_edges)
+                    repair_node, upd_nodes, upd_edges = await self.heal_node_failure(
+                        job_id, node, str(ex), current_nodes, current_edges
+                    )
+                    current_nodes.clear()
+                    current_nodes.extend(upd_nodes)
+                    current_edges.clear()
+                    current_edges.extend(upd_edges)
                     return await self.engine.execute_node(job_id, repair_node, node_context)
 
             # BARRIER JOIN: чекаємо завершення ВСІХ нод поточного батчу

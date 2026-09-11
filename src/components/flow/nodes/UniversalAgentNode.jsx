@@ -1,9 +1,11 @@
 import React from 'react';
 import { Handle, Position } from 'reactflow';
+import { PauseCircle } from 'lucide-react';
 
 const UniversalAgentNode = ({ data }) => {
   const { label, meta } = data;
   const role = meta?.role || 'AGENT';
+  const isBreakpoint = !!data?.is_breakpoint;
 
   // Алгебраїчне визначення станів та стилів
   const roleStyles = {
@@ -14,14 +16,23 @@ const UniversalAgentNode = ({ data }) => {
     DEFAULT: 'border-gray-500 bg-gray-900/20 text-gray-300'
   };
 
-  const currentStyle = roleStyles[role] || roleStyles.DEFAULT;
+  const currentStyle = isBreakpoint
+    ? 'border-amber-500 bg-amber-950/30 text-amber-300 shadow-[0_0_20px_rgba(245,158,11,0.25)]'
+    : (roleStyles[role] || roleStyles.DEFAULT);
 
   return (
     <div className={`px-4 py-3 rounded-lg border-2 backdrop-blur-md min-w-[220px] shadow-lg ${currentStyle}`}>
       <Handle type="target" position={Position.Top} className="w-2 h-2 !bg-gray-400 border-none" />
 
       <div className="flex flex-col">
-        <span className="text-[10px] font-bold tracking-wider opacity-70">{role}</span>
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-bold tracking-wider opacity-70">{role}</span>
+          {isBreakpoint && (
+            <span className="flex items-center text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.2 rounded-full font-bold border border-amber-500/40">
+              <PauseCircle className="w-2.5 h-2.5 mr-0.5" /> BP
+            </span>
+          )}
+        </div>
         <span className="text-sm font-semibold mt-1 text-white">{label}</span>
       </div>
 

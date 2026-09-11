@@ -182,7 +182,10 @@ class AgentEngine:
                     if msg.tool_calls:
                         for tc in msg.tool_calls:
                             t_name = tc.function.name
-                            t_args = json.loads(tc.function.arguments or "{}")
+                            try:
+                                t_args = json.loads(tc.function.arguments or "{}")
+                            except Exception:
+                                t_args = {"raw_arguments": tc.function.arguments}
 
                             if t_name not in scoped_tools:
                                 observation = (
@@ -256,9 +259,9 @@ class AgentEngine:
         
         try:
             start = plan_decision.find("[")
-            end = plan_decision.rfind("]") + 1
-            if start != -1 and end != -1:
-                return json.loads(plan_decision[start:end])
+            end = plan_decision.rfind("]")
+            if start != -1 and end != -1 and end > start:
+                return json.loads(plan_decision[start:end+1])
         except Exception as e:
             print(f"Plan parse fallback: {e}")
 

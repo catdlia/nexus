@@ -82,3 +82,26 @@ async def test_triangulate_with_error_shielding():
     failed_events = [e for e in events if e.get("event") == "model_failed"]
     assert len(failed_events) >= 1
     assert "Rate limit exceeded" in failed_events[0]["error"]
+
+@pytest.mark.asyncio
+async def test_triangulate_with_valid_key_not_misclassified_as_offline(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_prod_key_containing_word_key_998877")
+    mock_client = MagicMock()
+    mock_completions = MagicMock()
+
+    async def mock_create(model, messages, **kwargs):
+        mock_resp = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = "Consensus answer"
+        mock_resp.choices = [mock_choice]
+        return mock_resp
+
+    mock_completions.create = AsyncMock(side_effect=mock_create)
+    mock_client.chat.completions = mock_completions
+
+    result = await triangulate(
+        task="Test task",
+        context="Context",
+        client=mock_client
+    )
+    assert result == "Consensus answer"

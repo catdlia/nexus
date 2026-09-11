@@ -120,3 +120,51 @@ def test_graph_compiler_determine_node_type():
 
     default_log = [ActionLog(timestamp="12:00", action_type="thought", input_data="thinking")]
     assert compiler.determine_node_type(default_log) == "UNIVERSAL"
+
+def test_graph_compiler_pydantic_models():
+    from backend.models import DAGNode, DAGEdge
+    n1 = DAGNode(id="A", label="Node A")
+    n2 = DAGNode(id="B", label="Node B", dependencies=["A"])
+    e1 = DAGEdge(id="e1", source="A", target="B")
+
+    assert validate_dag([n1, n2], [e1]) is True
+    
+    sorted_nodes = topological_sort([n1, n2], [e1])
+    assert len(sorted_nodes) == 2
+    assert sorted_nodes[0].id == "A"
+    assert sorted_nodes[1].id == "B"
+
+    batches = find_parallel_batches([n1, n2], [e1])
+    assert len(batches) == 2
+    assert batches[0][0].id == "A"
+    assert batches[1][0].id == "B"
+
+def test_graph_compiler_duplicate_edges_resilience():
+    nodes = [{"id": "A"}, {"id": "B"}]
+    # Duplicate edge definitions
+    edges = [
+        {"source": "A", "target": "B"},
+        {"source": "A", "target": "B"},
+        {"source": "A", "target": "B"}
+    ]
+    assert validate_dag(nodes, edges) is True
+    batches = find_parallel_batches(nodes, edges)
+    assert len(batches) == 2
+    assert [n["id"] for n in batches[0]] == ["A"]
+    assert [n["id"] for n in batches[1]] == ["B"]
+
+def test_graph_compiler_type_hints_clean():
+    import typing
+    hints = typing.get_type_hints(GraphCompiler.__init__)
+    assert "api_key" in hints
+
+@pytest.mark.asyncio
+async def test_graph_compiler_incremental_with_dicts():
+    compiler = GraphCompiler(api_key=None)
+    actions = [
+        {"timestamp": "12:00", "action_type": "tool_call", "tool_name": "python_executor"}
+    ]
+    nodes = await compiler.compile_incremental([], actions, "job_1")
+    assert len(nodes) == 1
+    assert nodes[0]["node_type"] == "MAIN"
+    assert nodes[0]["actions_count"] == 1

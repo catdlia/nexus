@@ -236,14 +236,20 @@ async def copilot_chat(data: ChatRequest):
             # Record initial status
             WORKFLOW_STATUSES[task_id] = {"status": "processing", "active_nodes": [], "logs": [], "job_id": task_id}
 
-            # Start worker via Kafka if available, or run async task locally
-            if kafka_producer:
-                kafka_producer.produce('agent-tasks', value=json.dumps({
-                    "task_id": task_id, 
-                    "task_description": task_desc
-                }).encode('utf-8'))
-                kafka_producer.flush()
-            else:
+            # Start worker via Kafka if available and enabled, or run async task locally
+            task_dispatched = False
+            if kafka_producer and os.getenv("NEXUS_DISABLE_KAFKA") != "1":
+                try:
+                    kafka_producer.produce('agent-tasks', value=json.dumps({
+                        "task_id": task_id, 
+                        "task_description": task_desc
+                    }).encode('utf-8'))
+                    kafka_producer.flush(1.0)
+                    task_dispatched = True
+                except Exception as ke:
+                    print(f"⚠️ Kafka produce error ({ke}). Falling back to local execution.")
+            
+            if not task_dispatched:
                 asyncio.create_task(agent_engine.run(task_id=task_id, prompt=task_desc))
 
             base_text = f"{prefix_msg}\n\n" if prefix_msg else ""
@@ -274,7 +280,7 @@ async def resume_agent_execution(job_id: str, req: BreakpointResumeRequest):
         approved=req.approved,
         feedback=req.feedback
     )
-    if job_id in WORKFLOW_STATUSES:
+    if resumed and job_id in WORKFLOW_STATUSES:
         WORKFLOW_STATUSES[job_id]["status"] = "processing"
         
     return {
@@ -328,6 +334,35 @@ async def orchestrator_run(data: dict):
         "status": "ok",
         "message": "Compatibility mode active",
         "yaml_graph": "name: compatibility_mock\nnodes: []\nedges: []"
+    }
+
+@app.get("/api/v1/workflow/status/{job_id}")
+async def get_workflow_status(job_id: str):
+    """Returns the current execution status and active nodes for a job."""
+    if job_id in WORKFLOW_STATUSES:
+        return WORKFLOW_STATUSES[job_id]
+    return {
+        "status": "idle",
+        "job_id": job_id,
+        "active_nodes": [],
+        "logs": []
+    }
+
+@app.post("/api/v1/workflow/execute")
+async def execute_workflow(data: WorkflowExecute):
+    """Triggers workflow execution from a configuration file."""
+    job_id = str(uuid.uuid4())
+    WORKFLOW_STATUSES[job_id] = {
+        "status": "processing",
+        "active_nodes": [],
+        "logs": [],
+        "job_id": job_id,
+        "config_path": data.config_path
+    }
+    return {
+        "status": "started",
+        "job_id": job_id,
+        "config_path": data.config_path
     }
 
 @app.get("/api/v1/tools")

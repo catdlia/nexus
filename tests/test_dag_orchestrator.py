@@ -122,3 +122,55 @@ async def test_level_2_self_healing_runtime_graph_rewiring(orchestrator):
     # Downstream edge should have been rewired from flaky_node to repair_node
     downstream_edge = [e for e in updated_edges if e.get("target") == "downstream"][0]
     assert downstream_edge["source"] == repair_node["id"]
+
+@pytest.mark.asyncio
+async def test_dag_orchestrator_pydantic_nodes(orchestrator):
+    from backend.models import DAGNode, DAGEdge
+    n1 = DAGNode(id="p_root", label="Start Step")
+    n2 = DAGNode(id="p_child", label="End Step", dependencies=["p_root"])
+    e1 = DAGEdge(id="e_p", source="p_root", target="p_child")
+
+    res = await orchestrator.execute_dag(job_id="job_pydantic", nodes=[n1, n2], edges=[e1])
+    assert res["status"] == "completed"
+    assert "p_root" in res["results"]
+    assert "p_child" in res["results"]
+
+@pytest.mark.asyncio
+async def test_breakpoint_resume_node_id_mismatch(orchestrator):
+    nodes = [{"id": "step_a", "label": "Step A", "is_breakpoint": True}]
+    job_id = "job_bp_mismatch"
+
+    task = asyncio.create_task(orchestrator.execute_dag(job_id=job_id, nodes=nodes, edges=[]))
+    await asyncio.sleep(0.05)
+    assert orchestrator.is_job_paused(job_id) is True
+
+    # Trying to resume with wrong node_id should fail
+    resumed = orchestrator.resume_job(job_id, node_id="wrong_node_id", approved=True)
+    assert resumed is False
+    assert orchestrator.is_job_paused(job_id) is True
+
+    # Resuming with correct node_id should succeed
+    resumed_correct = orchestrator.resume_job(job_id, node_id="step_a", approved=True)
+    assert resumed_correct is True
+    await task
+    assert orchestrator.is_job_paused(job_id) is False
+
+@pytest.mark.asyncio
+async def test_breakpoint_human_rejection_triggers_self_healing(orchestrator):
+    nodes = [{"id": "step_reject", "label": "Suspect Node", "is_breakpoint": True}]
+    job_id = "job_bp_reject"
+
+    task = asyncio.create_task(orchestrator.execute_dag(job_id=job_id, nodes=nodes, edges=[]))
+    await asyncio.sleep(0.05)
+    assert orchestrator.is_job_paused(job_id) is True
+
+    # Reject with specific human feedback
+    resumed = orchestrator.resume_job(
+        job_id, 
+        node_id="step_reject", 
+        approved=False, 
+        feedback="Unsafe script - use sandboxed runner"
+    )
+    assert resumed is True
+    res = await task
+    assert res["status"] == "completed"

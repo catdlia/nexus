@@ -66,3 +66,33 @@ def test_deploy_agent_endpoint(client):
     assert data["api_key"].startswith("nxs_live_")
     assert "iframe_code" in data
     assert "widget_script" in data
+
+def test_workflow_status_and_execute_endpoints(client):
+    # Test execute
+    exec_resp = client.post("/api/v1/workflow/execute", json={"config_path": "backend/configs/sample.yaml"})
+    assert exec_resp.status_code == 200
+    exec_data = exec_resp.json()
+    assert exec_data["status"] == "started"
+    job_id = exec_data["job_id"]
+
+    # Test status lookup
+    status_resp = client.get(f"/api/v1/workflow/status/{job_id}")
+    assert status_resp.status_code == 200
+    status_data = status_resp.json()
+    assert status_data["job_id"] == job_id
+    assert status_data["status"] == "processing"
+
+    # Test unknown job status
+    unknown_resp = client.get("/api/v1/workflow/status/non-existent-job-xyz")
+    assert unknown_resp.status_code == 200
+    assert unknown_resp.json()["status"] == "idle"
+
+def test_breakpoint_resume_unpaused_job(client):
+    job_id = "job-never-paused-456"
+    resp = client.post(f"/api/v1/agent/{job_id}/resume", json={
+        "job_id": job_id,
+        "node_id": "step_1",
+        "approved": True
+    })
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "not_paused"

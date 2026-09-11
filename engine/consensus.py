@@ -43,9 +43,11 @@ async def triangulate(
     progress event emissions, and judge synthesis with graceful fallback.
     """
     api_key = os.getenv("GROQ_API_KEY")
+    key_clean = api_key.strip().lower() if api_key else ""
     is_offline = (
-        not api_key
-        or any(sub in api_key.strip().lower() for sub in ["key", "mock", "test", "dummy", "none", "placeholder"])
+        not key_clean
+        or key_clean in ["key", "mock", "test", "dummy", "none", "placeholder", "your_api_key", "your_key_here"]
+        or key_clean.startswith(("mock_", "test_", "dummy_"))
     )
     if client is None and not is_offline:
         client = AsyncGroq(api_key=api_key)

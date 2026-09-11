@@ -1,8 +1,8 @@
 import json
 import os
 import time
-from dataclasses import dataclass, asdict
-from typing import List, Dict, Any, Set
+from dataclasses import dataclass, asdict, is_dataclass
+from typing import List, Dict, Any, Set, Optional
 from groq import AsyncGroq
 
 @dataclass
@@ -14,23 +14,34 @@ class ActionLog:
     output_data: Any = None
     step_summary: str | None = None
 
-def _build_adj_list(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]) -> tuple[Dict[str, List[str]], Dict[str, int], Dict[str, Dict[str, Any]]]:
-    """Helper to build adjacency list, in-degree map, and node lookup."""
-    node_map = {str(n.get("id")): n for n in nodes if n.get("id") is not None}
+def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+    """Safely extracts field from either a dict or an object/Pydantic model."""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+def _build_adj_list(nodes: List[Any], edges: List[Any]) -> tuple[Dict[str, List[str]], Dict[str, int], Dict[str, Any]]:
+    """Helper to build adjacency list, in-degree map, and node lookup supporting both dicts and Pydantic models."""
+    node_map = {}
+    for n in nodes:
+        nid = _get_field(n, "id")
+        if nid is not None:
+            node_map[str(nid)] = n
+
     adj: Dict[str, List[str]] = {nid: [] for nid in node_map}
     in_degree: Dict[str, int] = {nid: 0 for nid in node_map}
 
     # Edges explicitly defined
     for edge in edges:
-        u = str(edge.get("source"))
-        v = str(edge.get("target"))
-        if u in node_map and v in node_map:
+        u = str(_get_field(edge, "source"))
+        v = str(_get_field(edge, "target"))
+        if u in node_map and v in node_map and v not in adj[u]:
             adj[u].append(v)
             in_degree[v] = in_degree.get(v, 0) + 1
 
     # Also check dependencies list on node if present
     for nid, node in node_map.items():
-        deps = node.get("dependencies") or []
+        deps = _get_field(node, "dependencies") or []
         for dep in deps:
             u = str(dep)
             if u in node_map and nid not in adj[u]:
@@ -150,12 +161,12 @@ class GraphCompiler:
         self.client = AsyncGroq(api_key=self.api_key) if self.api_key else None
         self.model = "llama-3.1-8b-instant"
 
-    async def classify_batch_to_node_label(self, actions: List[ActionLog]) -> str:
+    async def classify_batch_to_node_label(self, actions: List[Any]) -> str:
         """Класифікує групу дій та дає їм зрозумілу назву."""
         if not self.client:
             return "Опрацювання даних"
             
-        summary = "\n".join([f"- {a.action_type}: {str(a.tool_name or '')}" for a in actions])
+        summary = "\n".join([f"- {_get_field(a, 'action_type')}: {str(_get_field(a, 'tool_name') or '')}" for a in actions])
         prompt = f"""
 Проаналізуй список дій AI-агента і дай цій групі дій одну коротку назву (2-4 слова) українською мовою.
 Назва має описувати суть етапу (наприклад: "Збір ринкових даних", "Аналіз логів", "Валідація результату").
@@ -175,15 +186,15 @@ class GraphCompiler:
         except:
             return "Опрацювання даних"
 
-    def determine_node_type(self, actions: List[ActionLog]) -> str:
+    def determine_node_type(self, actions: List[Any]) -> str:
         """Визначає тип ноди на основі складу дій."""
-        types = [a.action_type for a in actions]
+        types = [_get_field(a, "action_type") for a in actions]
         if "verification" in types: return "CRITIC"
         if "summary" in types: return "SUMMARY"
-        if any(a.tool_name for a in actions): return "MAIN"
+        if any(_get_field(a, "tool_name") for a in actions): return "MAIN"
         return "UNIVERSAL"
 
-    async def compile_incremental(self, current_nodes: List[Dict], new_actions: List[ActionLog], job_id: str) -> List[Dict]:
+    async def compile_incremental(self, current_nodes: List[Dict], new_actions: List[Any], job_id: str) -> List[Dict]:
         """
         Додає нову ноду або оновлює існуючу на основі нових логів.
         Кожна група дій у ReAct-кроці = 1 нода.
@@ -194,11 +205,20 @@ class GraphCompiler:
         label = await self.classify_batch_to_node_label(new_actions)
         node_type = self.determine_node_type(new_actions)
         
+        serialized_actions = []
+        for a in new_actions:
+            if is_dataclass(a):
+                serialized_actions.append(asdict(a))
+            elif isinstance(a, dict):
+                serialized_actions.append(dict(a))
+            else:
+                serialized_actions.append(getattr(a, "__dict__", str(a)))
+
         new_node = {
             "id": f"node_{len(current_nodes)}",
             "label": label,
             "node_type": node_type,
-            "actions": [asdict(a) for a in new_actions],
+            "actions": serialized_actions,
             "actions_count": len(new_actions),
             "status": "completed"
         }

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { applyNodeChanges, applyEdgeChanges, addEdge } from 'reactflow'
 import yaml from 'js-yaml'
+import { CopilotAPI } from '../api/services'
 
 const DEFAULT_MODELS = [
   { id: 'meta-llama/llama-4-scout-17b-16e-instruct', name: 'Llama 4 Scout (17B)', status: 'idle', latency: null, preview: '' },
@@ -266,7 +267,6 @@ const useStore = create((set, get) => ({
     get().resetBrainstorming();
 
     try {
-      const { CopilotAPI } = await import('../api/services');
       const response = await CopilotAPI.chat(text, "", "", history);
       const responseText = response.text || response;
       const jobId = response.job_id;
@@ -305,19 +305,23 @@ const useStore = create((set, get) => ({
         if (data.event === 'graph_update') {
           const { nodes, edges } = data.payload || {};
           if (Array.isArray(nodes)) {
+            const currentNodes = get().nodes || [];
             set({ 
-              nodes: nodes.map((n, idx) => ({
-                id: n.id,
-                type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
-                position: { x: 250, y: idx * 180 + 50 },
-                data: { 
-                  label: n.label || n.id, 
-                  status: n.status, 
-                  model: n.model || 'llama-3.3-70b-versatile',
-                  is_breakpoint: !!n.is_breakpoint,
-                  meta: n.actions?.[0] || n.meta || {} 
-                }
-              })),
+              nodes: nodes.map((n, idx) => {
+                const existing = currentNodes.find(existingNode => existingNode.id === n.id);
+                return {
+                  id: n.id,
+                  type: n.node_type === 'CRITIC' ? 'critic' : n.node_type === 'SUMMARY' ? 'summary' : 'main',
+                  position: existing?.position || { x: 250, y: idx * 180 + 50 },
+                  data: { 
+                    label: n.label || n.id, 
+                    status: n.status, 
+                    model: n.model || 'llama-3.3-70b-versatile',
+                    is_breakpoint: !!n.is_breakpoint,
+                    meta: n.actions?.[0] || n.meta || {} 
+                  }
+                };
+              }),
               edges: (edges || []).map(e => ({ ...e, animated: true }))
             });
           }
